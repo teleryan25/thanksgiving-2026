@@ -1,8 +1,10 @@
 import { useState } from 'react';
-import { COOKWARE, EQUIPMENT_LIST } from '../domain/recipes';
 import type { Plan } from '../domain/scheduler';
-import { MINUTE, fmtTime } from '../domain/time';
+import { MINUTE, fmtMinutes, fmtTime } from '../domain/time';
 import { Sheet, TaskActions, TaskHeader, TaskMeta, TaskSteps, dishName, taskDef, type Dispatch } from './common';
+import { currentEvent } from './eventContext';
+
+const TEMP_COLORS: Record<number, string> = { 250: '#c9a227', 325: '#8a6d3b', 350: 'var(--sage)', 400: 'var(--terra)', 425: '#7a2e1d' };
 
 function Chart({ plan, now }: { plan: Plan; now: number }) {
   const all = Object.values(plan.tasks).filter((t) => t.startMs != null && t.endMs != null);
@@ -26,16 +28,18 @@ function Chart({ plan, now }: { plan: Plan; now: number }) {
           </span>
         ))}
       </div>
-      {[0, 1].map((rack) => (
-        <div key={rack}>
-          <div className="lane-label">Oven — {rack === 0 ? 'upper' : 'lower'} rack</div>
+      {currentEvent().ovens.flatMap((ov) => [0, 1].map((rack) => ({ ov, rack }))).map(({ ov, rack }) => (
+        <div key={`${ov.id}-${rack}`}>
+          <div className="lane-label">
+            {ov.name} — {rack === 0 ? 'upper' : 'lower'} rack
+          </div>
           <div className="lane">
             {nowLine}
             {plan.oven
-              .filter((o) => o.rack === rack || o.rack === 'both')
+              .filter((o) => o.ovenId === ov.id && (o.rack === rack || o.rack === 'both'))
               .map((o) => (
                 <div
-                  key={o.taskId}
+                  key={`${o.taskId}-${rack}`}
                   className={`bar ${o.transition ? 'trans' : `t${o.tempF}`} ${plan.tasks[o.taskId]!.status === 'done' ? 'done' : ''}`}
                   style={{ left: pct(o.startMs), width: w(o.startMs, o.endMs) }}
                   title={`${label(o.taskId)} ${fmtTime(o.startMs)}–${fmtTime(o.endMs)}`}
@@ -74,15 +78,11 @@ function Chart({ plan, now }: { plan: Plan; now: number }) {
         ))}
       </div>
       <div className="row small muted" style={{ marginTop: 6 }}>
-        <span className="chip" style={{ background: '#c9a227', color: '#fff' }}>
-          250°F
-        </span>
-        <span className="chip" style={{ background: 'var(--terra)', color: '#fff' }}>
-          400°F
-        </span>
-        <span className="chip" style={{ background: 'var(--sage)', color: '#fff' }}>
-          350°F
-        </span>
+        {[...new Set(plan.oven.filter((o) => !o.transition).map((o) => o.tempF))].map((tF) => (
+          <span key={tF} className="chip" style={{ background: TEMP_COLORS[tF] ?? 'var(--ink-3)', color: '#fff' }}>
+            {tF}°F
+          </span>
+        ))}
         <span className="chip">striped = changing temp</span>
       </div>
     </div>
@@ -93,8 +93,49 @@ export function TimelineTab({ plan, now, dispatch, toast }: { plan: Plan; now: n
   const [selected, setSelected] = useState<string | null>(null);
   const statusChip = (s: string) =>
     s === 'done' ? 'sage' : s === 'running' ? 'amber' : s === 'blocked' || s === 'unschedulable' ? 'terra' : s === 'skipped' ? '' : 'dark';
+  const ev = currentEvent();
+  const st = plan.stats;
   return (
     <>
+      <div className="section-title" style={{ marginTop: 0 }}>
+        Plan load · hands-on ×{(st.activeMin / Math.max(1, st.activeRawMin)).toFixed(2)} of recipe pace
+      </div>
+      <div className="card stat-grid" data-testid="plan-stats">
+        <div>
+          <span className="small muted">Start → {ev.meal.toLowerCase()}</span>
+          <b className="num">
+            {st.startMs ? fmtTime(st.startMs) : '—'} → {plan.dinnerMs ? fmtTime(plan.dinnerMs) : '—'}
+          </b>
+        </div>
+        <div>
+          <span className="small muted">Hands-on planned</span>
+          <b className="num">{fmtMinutes(st.activeMin)}</b>
+          <span className="small muted">recipe pace {fmtMinutes(st.activeRawMin)}</span>
+        </div>
+        <div>
+          <span className="small muted">Before final 30 min</span>
+          <b className="num">{Math.round(st.utilizationPre * 100)}% busy</b>
+        </div>
+        <div>
+          <span className="small muted">Largest flex block</span>
+          <b className="num">{st.flexMin} min</b>
+          <span className="small muted">{st.idleMin} min idle in all</span>
+        </div>
+        {st.helperMin > 0 && (
+          <div>
+            <span className="small muted">Indra hands-on</span>
+            <b className="num">{fmtMinutes(st.helperMin)}</b>
+          </div>
+        )}
+        {st.nightActiveMin > 0 && (
+          <div>
+            <span className="small muted">Night before</span>
+            <b className="num">{st.nightActiveMin} min</b>
+          </div>
+        )}
+      </div>
+      <p className="small muted">Durations on this page include your pace setting. Oven, chill and soak times are never shortened; a late forecast is shown instead.</p>
+
       {plan.warnings.length > 0 && (
         <>
           <div className="section-title" style={{ marginTop: 0 }}>
@@ -124,7 +165,7 @@ export function TimelineTab({ plan, now, dispatch, toast }: { plan: Plan; now: n
         </>
       )}
 
-      <div className="section-title">Oven, burners & cook</div>
+      <div className="section-title">Ovens, burners & cook</div>
       <div className="card">
         <Chart plan={plan} now={now} />
       </div>
@@ -137,6 +178,7 @@ export function TimelineTab({ plan, now, dispatch, toast }: { plan: Plan; now: n
             <div className="grow">
               <b>{taskDef(o.taskId).title}</b>
               <div className="small muted">
+                {o.ovenId !== 'main' ? `Oven ${o.ovenId} · ` : ''}
                 {o.rack === 'both' ? 'Whole oven' : o.rack === 0 ? 'Upper rack' : 'Lower rack'} · until {fmtTime(o.endMs)}
                 {o.transition && ' · confirm with oven thermometer'}
               </div>
@@ -152,7 +194,7 @@ export function TimelineTab({ plan, now, dispatch, toast }: { plan: Plan; now: n
             <tr>
               <th>Dish</th>
               <th>So far</th>
-              <th>By dinner</th>
+              <th>By {ev.meal.toLowerCase()}</th>
               <th>Refrigerate by</th>
             </tr>
           </thead>
@@ -168,8 +210,8 @@ export function TimelineTab({ plan, now, dispatch, toast }: { plan: Plan; now: n
           </tbody>
         </table>
         <p className="small muted">
-          Counts time cooked food spends out of the oven/pan before serving. Limit: 2 hours total (1 hour above 90°F). Nothing is assumed to be held hot unless you measure ≥140°F.
-          Reheat leftovers to 165°F.
+          Counts time cooked food spends out of the oven, pan or fridge before serving. Limit: 2 hours total (1 hour above 90°F){ev.exposureWarnMin ? `, warning from ${ev.exposureWarnMin} min` : ''}. Nothing is assumed
+          to be held hot unless you measure ≥140°F. Pausing does not pause this clock. Reheat leftovers to 165°F.
         </p>
       </div>
 
@@ -189,6 +231,7 @@ export function TimelineTab({ plan, now, dispatch, toast }: { plan: Plan; now: n
                 <div className="small muted">
                   {dishName(d.dish)}
                   {pt.endMs ? ` · until ${fmtTime(pt.endMs)}` : ''}
+                  {pt.startMs && pt.endMs && pt.status !== 'done' ? ` · ${Math.round((pt.endMs - pt.startMs) / MINUTE)} min` : ''}
                   {d.deps.length > 0 && ` · after ${d.deps.map((x) => taskDef(x.id).title).join(', ')}`}
                 </div>
                 {pt.status !== 'done' && pt.blockers.length > 0 && <div className="small" style={{ color: 'var(--terra)' }}>⛔ {pt.blockers.join(' · ')}</div>}
@@ -202,7 +245,7 @@ export function TimelineTab({ plan, now, dispatch, toast }: { plan: Plan; now: n
       <div className="card">
         <table className="simple">
           <tbody>
-            {COOKWARE.map((c) => {
+            {ev.cookware.map((c) => {
               const uses = plan.order.filter((id) => plan.tasks[id]!.cookware.includes(c.id));
               return (
                 <tr key={c.id}>
@@ -219,7 +262,7 @@ export function TimelineTab({ plan, now, dispatch, toast }: { plan: Plan; now: n
         <details>
           <summary>Full equipment list</summary>
           <ul className="plain">
-            {EQUIPMENT_LIST.map((e) => (
+            {ev.equipmentList.map((e) => (
               <li key={e}>{e}</li>
             ))}
           </ul>

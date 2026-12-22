@@ -1,15 +1,15 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { renderStep } from '../domain/audit';
 import type { TaskDef } from '../domain/model';
-import { DISHES, TASKS, COOKWARE } from '../domain/recipes';
+import { currentEvent, currentTasks } from './eventContext';
 import type { Plan, PlannedTask } from '../domain/scheduler';
 import type { Action } from '../domain/state';
 import { MINUTE, fmtDuration, fmtMinutes, fmtTime } from '../domain/time';
 import { remainingMs, timerStatus, type Timer } from '../domain/timers';
 
-export const taskDef = (id: string): TaskDef => TASKS.find((t) => t.id === id)!;
-export const dishName = (id: string) => (id === 'kitchen' ? 'Oven' : (DISHES.find((d) => d.id === id)?.short ?? id));
-export const cookwareName = (id: string) => COOKWARE.find((c) => c.id === id)?.name ?? id;
+export const taskDef = (id: string): TaskDef => currentTasks().find((t) => t.id === id) ?? currentEvent().onDemand.find((t) => t.id === id)!;
+export const dishName = (id: string) => (id === 'kitchen' ? (currentEvent().ovens.length > 1 ? 'Kitchen' : 'Oven') : (currentEvent().dishes.find((d) => d.id === id)?.short ?? id));
+export const cookwareName = (id: string) => currentEvent().cookware.find((c) => c.id === id)?.name ?? id;
 
 export type Dispatch = (a: Action) => { ok: boolean; message?: string };
 
@@ -63,11 +63,15 @@ export function TaskHeader({ def, pt }: { def: TaskDef; pt?: PlannedTask | undef
 
 export function TaskMeta({ def, pt }: { def: TaskDef; pt?: PlannedTask | undefined }) {
   const d = def.duration;
+  const raw = def.raw;
+  const paced = raw && (raw.duration.nominal !== d.nominal || raw.lead !== def.lead || raw.tail !== def.tail);
   return (
     <div className="meta">
       <div>
-        <span>Time</span>
+        <span>{def.attention === 'active' ? 'Planned time' : 'Cook time'}</span>
         {d.min === d.max ? fmtMinutes(d.min) : `${d.min}–${d.max} min`}
+        {paced && def.attention === 'active' && <div className="small muted">recipe pace {raw!.duration.nominal} min</div>}
+        {paced && def.attention !== 'active' && <div className="small muted">hands-on {(def.lead ?? 0) + (def.tail ?? 0)} min (recipe pace {(raw!.lead ?? 0) + (raw!.tail ?? 0)})</div>}
       </div>
       {def.heat && (
         <div>
@@ -89,8 +93,14 @@ export function TaskMeta({ def, pt }: { def: TaskDef; pt?: PlannedTask | undefin
       ) : null}
       {pt?.rack != null && (
         <div>
-          <span>Oven rack</span>
+          <span>{def.oven?.id ? `Oven ${def.oven.id} rack` : 'Oven rack'}</span>
           {pt.rack === 'both' ? 'Both racks' : pt.rack === 0 ? 'Upper' : 'Lower'}
+        </div>
+      )}
+      {pt?.overrunEstimate && pt.endMs != null && (
+        <div style={{ gridColumn: '1 / -1' }}>
+          <span>Running over</span>
+          Estimated done ~{fmtTime(pt.endMs)} — an estimate, not a fact. Use Extend to set your own.
         </div>
       )}
       <div style={{ gridColumn: '1 / -1' }}>
@@ -237,7 +247,7 @@ export function TaskActions({ def, plan, now, dispatch, toast }: { def: TaskDef;
 
   const early = pt.status === 'running' && def.enforceMin && pt.minEndMs != null && now < pt.minEndMs;
   const openCps = pt.checkpoints.filter((c) => !c.done);
-  const dependents = TASKS.filter((t) => t.deps.some((d) => d.id === def.id && !d.soft));
+  const dependents = currentTasks().filter((t) => t.deps.some((d) => d.id === def.id && !d.soft));
   const needsUnsafe = !!(def.critical || def.safety);
 
   if (pt.status === 'done' || pt.status === 'skipped') return null;

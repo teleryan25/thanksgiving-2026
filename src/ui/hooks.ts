@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Plan, PlanInput } from '../domain/scheduler';
 import { planAsync } from './workerClient';
+import { DEFAULT_EVENT, isEventId, type EventId } from '../domain/events';
 import { ActionError, initialState, planInputFrom, reduce, type Action, type CookState } from '../domain/state';
-import { KEYS, loadState, saveState, type KV } from '../domain/storage';
+import { KEYS, keyFor, loadState, saveState, type KV } from '../domain/storage';
 import { MINUTE } from '../domain/time';
 
 export type Mode = 'live' | 'sim';
@@ -23,6 +24,11 @@ export function readMode(kv: KV): Mode {
   return kv.getItem(KEYS.mode) === 'sim' ? 'sim' : 'live';
 }
 
+export function readEvent(kv: KV): EventId {
+  const v = kv.getItem(KEYS.event);
+  return isEventId(v) ? v : DEFAULT_EVENT;
+}
+
 /** Re-render every `ms` (and immediately when the page becomes visible again). */
 export function useTicker(ms = 1000): number {
   const [tick, setTick] = useState(() => Date.now());
@@ -41,6 +47,7 @@ export function useTicker(ms = 1000): number {
 }
 
 export interface Store {
+  eventId: EventId;
   mode: Mode;
   state: CookState;
   now: number;
@@ -51,10 +58,10 @@ export interface Store {
 }
 
 /** Loads/saves the namespace's state and injects the right clock (real or simulated). */
-export function useCookStore(kv: KV, mode: Mode): Store {
+export function useCookStore(kv: KV, mode: Mode, eventId: EventId): Store {
   const realNow = useTicker(1000);
   const [{ state, notices }, setBundle] = useState(() => {
-    const r = loadState(kv, mode, Date.now());
+    const r = loadState(kv, mode, Date.now(), eventId);
     return { state: r.state, notices: r.notices };
   });
   const [saveOk, setSaveOk] = useState(true);
@@ -62,33 +69,35 @@ export function useCookStore(kv: KV, mode: Mode): Store {
   stateRef.current = state;
 
   useEffect(() => {
-    const r = loadState(kv, mode, Date.now());
+    const r = loadState(kv, mode, Date.now(), eventId);
     setBundle({ state: r.state, notices: r.notices });
-  }, [kv, mode]);
+  }, [kv, mode, eventId]);
 
-  // Persist on every change.
+  const matches = state.namespace === mode && state.eventId === eventId;
+  // Persist on every change (only the event/namespace this state belongs to).
   useEffect(() => {
-    if (state.namespace !== mode) return;
+    if (state.namespace !== mode || state.eventId !== eventId) return;
     setSaveOk(saveState(kv, state, Date.now()));
-  }, [kv, state, mode]);
+  }, [kv, state, mode, eventId]);
 
   // Pick up changes from another tab.
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === KEYS[mode]) {
-        const r = loadState(kv, mode, Date.now());
+      if (e.key === keyFor(eventId, mode)) {
+        const r = loadState(kv, mode, Date.now(), eventId);
         setBundle((b) => ({ state: r.state, notices: b.notices }));
       }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, [kv, mode]);
+  }, [kv, mode, eventId]);
 
   const now = mode === 'sim' ? (state.simNow ?? realNow) : realNow;
 
   const dispatch = useCallback(
     (a: Action) => {
       const cur = stateRef.current;
+      if (cur.eventId !== eventId || cur.namespace !== mode) return { ok: false, message: 'Still loading — try again.' };
       const t = mode === 'sim' ? (cur.simNow ?? Date.now()) : Date.now();
       try {
         const r = reduce(cur, a, t);
@@ -100,12 +109,13 @@ export function useCookStore(kv: KV, mode: Mode): Store {
         throw err;
       }
     },
-    [mode],
+    [mode, eventId],
   );
 
   return {
+    eventId,
     mode,
-    state: state.namespace === mode ? state : initialState(mode, Date.now()),
+    state: matches ? state : initialState(mode, Date.now(), eventId),
     now,
     dispatch,
     notices,
@@ -117,7 +127,7 @@ export function useCookStore(kv: KV, mode: Mode): Store {
 /** Plan in a Web Worker so the UI never janks; recomputes on state change and each minute. */
 export function usePlan(state: CookState, now: number): { plan: Plan | null; input: PlanInput; computing: boolean } {
   const minute = Math.floor(now / MINUTE);
-  const [result, setResult] = useState<{ plan: Plan; key: PlanInput } | null>(null);
+  const [result, setResult] = useState<{ plan: Plan; key: PlanInput; ev: string; ns: string } | null>(null);
   const prevRef = useRef<Plan | null>(null);
   const input = useMemo(() => {
     const base = planInputFrom(state, now);
@@ -128,16 +138,22 @@ export function usePlan(state: CookState, now: number): { plan: Plan | null; inp
     for (const [id, x] of Object.entries(prev.tasks)) if (x.status === 'scheduled' && x.startMs != null) hint[id] = x.startMs;
     return { ...base, hint };
   }, [state, minute]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A plan for another event must never be shown.
+  useEffect(() => {
+    prevRef.current = null;
+    setResult(null);
+  }, [state.eventId, state.namespace]);
   useEffect(() => {
     let live = true;
-    void planAsync(input).then((p) => {
+    void planAsync(input, state.eventId).then((p) => {
       if (!live) return;
       prevRef.current = p;
-      setResult({ plan: p, key: input });
+      setResult({ plan: p, key: input, ev: state.eventId, ns: state.namespace });
     });
     return () => {
       live = false;
     };
   }, [input]);
-  return { plan: result?.plan ?? null, input, computing: result?.key !== input };
+  const ok = result && result.ev === state.eventId && result.ns === state.namespace;
+  return { plan: ok ? result.plan : null, input, computing: result?.key !== input };
 }

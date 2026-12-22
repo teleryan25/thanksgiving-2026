@@ -1,5 +1,6 @@
 import type { Plan } from '../domain/scheduler';
 import { derive, type CookState } from '../domain/state';
+import { getEvent } from '../domain/events';
 import { MINUTE, fmtDay, fmtTime } from '../domain/time';
 import { nextDeadline } from '../domain/timers';
 import type { Dispatch } from './common';
@@ -55,9 +56,11 @@ export function SimBar({ state, plan, now, dispatch, toast, exit }: { state: Coo
         >
           Finish running now
         </button>
-        <button className="btn small" onClick={() => dispatch({ type: 'setTurkeyEta', ms: derive(state.events).turkeyEtaMs + 15 * MINUTE })} data-testid="sim-turkey">
-          Turkey +15m
-        </button>
+        {getEvent(state.eventId).hasTurkey && (
+          <button className="btn small" onClick={() => dispatch({ type: 'setTurkeyEta', ms: derive(state.events, state.eventId).turkeyEtaMs + 15 * MINUTE })} data-testid="sim-turkey">
+            Turkey +15m
+          </button>
+        )}
         <button className="btn small" onClick={() => dispatch({ type: 'reset', scope: 'all' })} data-testid="sim-reset">
           Reset sim
         </button>

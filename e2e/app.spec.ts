@@ -1,9 +1,14 @@
 import { expect, test } from '@playwright/test';
 import { doneCount, enterSim, expectNoHorizontalOverflow, trackErrors } from './helpers';
 
+// Original Thanksgiving regression suite: unchanged logic, run against the Thanksgiving event
+// (Christmas Brunch is now the default event for this deployment).
 test.beforeEach(async ({ page }) => {
   await page.goto('./');
-  await page.evaluate(() => localStorage.clear());
+  await page.evaluate(() => {
+    localStorage.clear();
+    localStorage.setItem('hcc:event', 'thanksgiving-2026');
+  });
   await page.reload();
 });
 

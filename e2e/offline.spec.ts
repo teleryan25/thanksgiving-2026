@@ -4,6 +4,7 @@ import { trackErrors } from './helpers';
 test('becomes offline-ready only after a verified cache, then reloads offline', async ({ page, context }) => {
   const errs = trackErrors(page);
   await page.goto('./');
+  await page.evaluate(() => localStorage.setItem('hcc:event', 'thanksgiving-2026'));
   await page.evaluate(async () => {
     await navigator.serviceWorker.ready;
   });
@@ -24,6 +25,13 @@ test('becomes offline-ready only after a verified cache, then reloads offline', 
     return document.fonts.check('16px "Space Grotesk"');
   });
   expect(fontsOk).toBe(true);
+  // Christmas Brunch works offline too.
+  await page.getByTestId('event-chip').click();
+  await page.getByTestId('event-christmas-2026').click();
+  await page.getByTestId('tab-cook').click();
+  await expect(page.getByTestId('now-card')).toBeVisible({ timeout: 30_000 });
+  await page.getByTestId('tab-recipes').click();
+  await expect(page.getByTestId('recipe-biscuits')).toBeVisible();
   await context.setOffline(false);
   expect(errs.filter((e) => !e.includes('net::ERR_INTERNET_DISCONNECTED'))).toEqual([]);
 });

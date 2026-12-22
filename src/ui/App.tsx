@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { baselineInput } from '../domain/fixtures';
-import { DATA_VERSION } from '../domain/recipes';
+import { EVENTS, EVENT_IDS, getEvent, type EventId } from '../domain/events';
+import { baselineInput, eventBaselineInput, eventPlanSettings } from '../domain/fixtures';
+import { resolveTasks } from '../domain/events';
 import type { Plan } from '../domain/scheduler';
 import { derive } from '../domain/state';
 import { KEYS } from '../domain/storage';
@@ -8,7 +9,8 @@ import { fmtTime } from '../domain/time';
 import { alertingTimers } from '../domain/timers';
 import { acquireWakeLock, beep, releaseWakeLock, vibrate } from './alarm';
 import { CookTab } from './CookTab';
-import { readMode, safeStorage, useCookStore, usePlan, type Mode } from './hooks';
+import { setCurrentEvent } from './eventContext';
+import { readEvent, readMode, safeStorage, useCookStore, usePlan, type Mode } from './hooks';
 import { PrintCookbook, RecipesTab } from './RecipesTab';
 import { SettingsSheet } from './Settings';
 import { ShoppingTab } from './ShoppingTab';
@@ -27,6 +29,7 @@ const TABS: [Tab, string, string][] = [
 export function App({ swUpdate }: { swUpdate: { ready: boolean; apply: () => void; subscribe: (cb: () => void) => () => void } }) {
   const kv = useMemo(() => safeStorage(), []);
   const [mode, setModeState] = useState<Mode>(() => readMode(kv));
+  const [eventId, setEventState] = useState<EventId>(() => readEvent(kv));
   const setMode = useCallback(
     (m: Mode) => {
       kv.setItem(KEYS.mode, m);
@@ -34,13 +37,23 @@ export function App({ swUpdate }: { swUpdate: { ready: boolean; apply: () => voi
     },
     [kv],
   );
-  const store = useCookStore(kv, mode);
+  const setEvent = useCallback(
+    (id: EventId) => {
+      kv.setItem(KEYS.event, id);
+      setEventState(id);
+    },
+    [kv],
+  );
+  const ev = getEvent(eventId);
+  const store = useCookStore(kv, mode, eventId);
   const { state, now, dispatch } = store;
+  setCurrentEvent(ev, state.settings);
   const { plan } = usePlan(state, now);
   const [tab, setTab] = useState<Tab>('cook');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [eventPicker, setEventPicker] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const [baseline, setBaseline] = useState<Plan | null>(null);
+  const [baseline, setBaseline] = useState<{ ev: EventId; plan: Plan } | null>(null);
   const [audioVerified, setAudioVerified] = useState(false);
   const [, force] = useState(0);
   const toastTimer = useRef<number | undefined>(undefined);
@@ -53,11 +66,23 @@ export function App({ swUpdate }: { swUpdate: { ready: boolean; apply: () => voi
   }, []);
 
   useEffect(() => swUpdate.subscribe(() => force((x) => x + 1)), [swUpdate]);
-
-  // Baseline schedule for the printable cookbook (computed off the main thread).
   useEffect(() => {
-    void planAsync(baselineInput()).then(setBaseline);
-  }, []);
+    document.title = `${ev.short} · Holiday Command Center`;
+  }, [ev]);
+
+  // Baseline schedule for the printable cookbook (computed off the main thread), for the cook's own
+  // kitchen setup, pace and staffing.
+  const setupKey = JSON.stringify([state.settings.pace, state.settings.cookware, state.settings.ovens, state.settings.burners]);
+  useEffect(() => {
+    let live = true;
+    const ev2 = getEvent(eventId);
+    const s2 = eventPlanSettings(ev2, { pace: state.settings.pace, cookware: state.settings.cookware, ovens: state.settings.ovens, burners: state.settings.burners });
+    const input = eventId === 'thanksgiving-2026' ? baselineInput() : eventBaselineInput(ev2, { settings: s2, tasks: resolveTasks(ev2, s2) });
+    void planAsync(input, eventId).then((p) => live && setBaseline({ ev: eventId, plan: p }));
+    return () => {
+      live = false;
+    };
+  }, [eventId, setupKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Foreground alarms: beep/vibrate while any timer is expired and unacknowledged.
   const alerting = alertingTimers(state.timers, now);
@@ -86,7 +111,7 @@ export function App({ swUpdate }: { swUpdate: { ready: boolean; apply: () => voi
     return () => document.removeEventListener('visibilitychange', vis);
   }, [state.settings.wakeLock]);
 
-  const d = derive(state.events);
+  const d = derive(state.events, eventId);
   const statusClass = plan ? `status-${plan.status}` : '';
   const pct = plan ? Math.round((plan.progress.done / Math.max(1, plan.progress.total)) * 100) : 0;
 
@@ -98,17 +123,21 @@ export function App({ swUpdate }: { swUpdate: { ready: boolean; apply: () => voi
           <div className="clock" data-testid="clock">
             {fmtTime(now)}
           </div>
+          <button className="event-chip" onClick={() => setEventPicker(true)} data-testid="event-chip" aria-label={`Event: ${ev.name}. Change event`}>
+            <span aria-hidden>{ev.emoji}</span> {ev.short} <span aria-hidden>▾</span>
+          </button>
           <div className="spacer" />
           <button className="icon-btn" aria-label="Settings" onClick={() => setSettingsOpen(true)} data-testid="btn-settings">
             ⚙
           </button>
         </div>
+        <div className="app-name small">Holiday Command Center</div>
         <div className="top-stats">
           <span>
             Target <b className="num">{fmtTime(d.targetMs)}</b>
           </span>
           <span data-testid="projected">
-            Dinner <b className="num proj">{plan?.dinnerMs ? fmtTime(plan.dinnerMs) : '…'}</b>{' '}
+            {ev.meal} <b className="num proj">{plan?.dinnerMs ? fmtTime(plan.dinnerMs) : '…'}</b>{' '}
             {plan && (plan.status === 'on-target' ? 'on target' : plan.status === 'acceptable' ? `+${plan.lateMin} min` : plan.status === 'late' ? `${plan.lateMin} min late` : 'blocked')}
           </span>
           <span>
@@ -134,7 +163,7 @@ export function App({ swUpdate }: { swUpdate: { ready: boolean; apply: () => voi
         </div>
       )}
 
-      <main>
+      <main key={`${eventId}-${mode}`}>
         {!plan ? (
           <div className="card" data-testid="planning">
             Planning…
@@ -146,11 +175,11 @@ export function App({ swUpdate }: { swUpdate: { ready: boolean; apply: () => voi
         ) : tab === 'recipes' ? (
           <RecipesTab checks={state.recipeChecks} dispatch={dispatch} />
         ) : (
-          <ShoppingTab checks={state.shopping} dispatch={dispatch} />
+          <ShoppingTab checks={state.shopping} dispatch={dispatch} settings={state.settings} />
         )}
       </main>
 
-      <PrintCookbook baseline={baseline} />
+      <PrintCookbook baseline={baseline?.ev === eventId ? baseline.plan : null} />
 
       <nav className="tabs no-print" role="tablist">
         {TABS.map(([id, label, ico]) => (
@@ -170,6 +199,29 @@ export function App({ swUpdate }: { swUpdate: { ready: boolean; apply: () => voi
         </div>
       )}
 
+      {eventPicker && (
+        <div className="overlay" role="dialog" aria-modal="true" aria-label="Choose event" onClick={() => setEventPicker(false)} data-testid="event-picker">
+          <div className="sheet" onClick={(e) => e.stopPropagation()}>
+            <h2>Choose event</h2>
+            <p className="small muted">Each event keeps its own progress, timers, settings and shopping checks. Switching never changes or resets the other event.</p>
+            {EVENT_IDS.map((id) => (
+              <button
+                key={id}
+                className={`btn big ${id === eventId ? 'primary' : ''}`}
+                style={{ width: '100%', marginBottom: 8, justifyContent: 'flex-start' }}
+                data-testid={`event-${id}`}
+                onClick={() => {
+                  setEvent(id);
+                  setEventPicker(false);
+                }}
+              >
+                {EVENTS[id].emoji} {EVENTS[id].name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {settingsOpen && (
         <SettingsSheet
           state={state}
@@ -179,7 +231,9 @@ export function App({ swUpdate }: { swUpdate: { ready: boolean; apply: () => voi
           onClose={() => setSettingsOpen(false)}
           mode={mode}
           setMode={setMode}
-          runDiag={(full) => diagAsync(full, DATA_VERSION)}
+          eventId={eventId}
+          setEvent={setEvent}
+          runDiag={(full) => diagAsync(full, ev.dataVersion, eventId)}
           updateReady={swUpdate.ready}
           applyUpdate={swUpdate.apply}
           audioVerified={audioVerified}

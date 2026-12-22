@@ -1,25 +1,14 @@
 import { useState } from 'react';
 import { recipeCardLines, renderStep } from '../domain/audit';
-import { DISHES, EQUIPMENT_LIST, TASKS } from '../domain/recipes';
 import type { Plan } from '../domain/scheduler';
-import { fmtTime } from '../domain/time';
+import { fmtDay, fmtTime } from '../domain/time';
 import { dishName, taskDef, type Dispatch } from './common';
-
-const ORDER = ['compote', 'stuffing', 'mash', 'sweetpotato', 'greenbeans', 'mac', 'corn', 'gravy', 'turkey', 'bread'] as const;
-
-export const FOOD_SAFETY = [
-  'Sausage: 160°F. Sweet potato casserole: 160°F (contains egg). Stuffing center and turkey: 165°F.',
-  'Use an instant-read thermometer; a timer going off never means food is done.',
-  'Cooked food: no more than 2 hours total at room temperature (1 hour if the room is above 90°F), counting time before and after serving.',
-  'Nothing is "held hot" unless you measure it at 140°F or above. Counter rests are fine but food cools.',
-  'Refrigerate leftovers in shallow containers promptly. Reheat leftovers to 165°F.',
-  'Never taste anything containing raw egg. Wash hands and tools after handling raw egg or raw sausage.',
-  'Glass dishes: avoid thermal shock — no cold dish into a hot oven, no hot dish on a wet or cold surface.',
-];
+import { currentEvent, currentTasks } from './eventContext';
 
 function RecipeBody({ dishId, checks, dispatch, print = false }: { dishId: string; checks: Record<string, boolean>; dispatch?: Dispatch; print?: boolean }) {
-  const d = DISHES.find((x) => x.id === dishId)!;
-  const tasks = TASKS.filter((t) => t.dish === dishId);
+  const ev = currentEvent();
+  const d = ev.dishes.find((x) => x.id === dishId)!;
+  const tasks = [...currentTasks(), ...ev.onDemand].filter((t) => t.dish === dishId);
   const Check = ({ k, children }: { k: string; children: React.ReactNode }) =>
     print ? (
       <li>{children}</li>
@@ -33,6 +22,36 @@ function RecipeBody({ dishId, checks, dispatch, print = false }: { dishId: strin
     );
   return (
     <>
+      {d.yield && (
+        <p>
+          <b>Makes:</b> {d.yield}
+        </p>
+      )}
+      {d.source && (
+        <div className="provenance" data-testid={`source-${d.id}`}>
+          Adapted from{' '}
+          <a href={d.source.url} target="_blank" rel="noopener noreferrer">
+            {d.source.publisher}
+          </a>{' '}
+          {d.source.note && <span>({d.source.note}) </span>}
+          {d.source.rating != null && d.source.votes != null ? (
+            <> — publisher-reported {d.source.rating.toFixed(2)}/5 from {d.source.votes.toLocaleString('en-US')} votes when researched. That rating is for the original recipe, not this adaptation.</>
+          ) : (
+            <> — store-bought product; follow the package.</>
+          )}
+          {d.adaptations && d.adaptations.length > 0 && (
+            <>
+              {' '}
+              <b>Changes here (planning adaptations, not physically tested):</b>
+              <ul className="plain">
+                {d.adaptations.map((a) => (
+                  <li key={a}>• {a}</li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      )}
       {d.notes.map((n) => (
         <p key={n} className="muted">
           {n}
@@ -47,7 +66,7 @@ function RecipeBody({ dishId, checks, dispatch, print = false }: { dishId: strin
       )}
       <h3>Ingredients</h3>
       <ul className="plain">
-        {recipeCardLines(d).map((l) => (
+        {recipeCardLines(d, ev.ingredients).map((l) => (
           <Check key={l.name} k={`ing:${d.id}:${l.name}`}>
             <b>{l.name}</b> — {l.parts.join('; ')}
           </Check>
@@ -98,6 +117,7 @@ function RecipeBody({ dishId, checks, dispatch, print = false }: { dishId: strin
 
 export function RecipesTab({ checks, dispatch }: { checks: Record<string, boolean>; dispatch: Dispatch }) {
   const [open, setOpen] = useState<string | null>(null);
+  const ev = currentEvent();
   return (
     <>
       <div className="row no-print" style={{ marginBottom: 8 }}>
@@ -109,8 +129,8 @@ export function RecipesTab({ checks, dispatch }: { checks: Record<string, boolea
         </button>
       </div>
       <div className="card warn small">These recipe adaptations are intentional and have not been physically test-cooked. Trust your thermometer and doneness cues.</div>
-      {ORDER.map((id) => {
-        const d = DISHES.find((x) => x.id === id)!;
+      {ev.recipeOrder.map((id) => {
+        const d = ev.dishes.find((x) => x.id === id)!;
         const isOpen = open === id;
         return (
           <div className="card" key={id} data-testid={`recipe-${id}`}>
@@ -131,20 +151,41 @@ export function RecipesTab({ checks, dispatch }: { checks: Record<string, boolea
       <div className="card">
         <h2>Food safety</h2>
         <ul className="plain">
-          {FOOD_SAFETY.map((f) => (
+          {ev.foodSafety.map((f) => (
             <li key={f}>{f}</li>
           ))}
         </ul>
+        {ev.foodSafetySources.length > 0 && (
+          <p className="small muted">
+            Sources:{' '}
+            {ev.foodSafetySources.map((u, i) => (
+              <span key={u}>
+                {i > 0 && ' · '}
+                <a href={u} target="_blank" rel="noopener noreferrer">
+                  {new URL(u).hostname}
+                </a>
+              </span>
+            ))}
+          </p>
+        )}
       </div>
     </>
   );
 }
 
 export function PrintCookbook({ baseline }: { baseline: Plan | null }) {
+  const ev = currentEvent();
   return (
     <div className="print-only" data-testid="print-cookbook">
-      <h1>Thanksgiving Emergency Cookbook — Thu Nov 26, 2026</h1>
-      <p>Start 8:00 AM · Dinner 1:00 PM (1:15 acceptable) · One oven, two racks · Devin brings the smoked turkey (ETA 12:30) and Parmesan bread.</p>
+      <h1>
+        {ev.short} Emergency Cookbook — {fmtDay(ev.defaults.targetMs)}, {ev.date.year}
+      </h1>
+      <p>{ev.intro}</p>
+      {ev.id !== 'thanksgiving-2026' && (
+        <p>
+          Baseline: kitchen start {fmtTime(ev.defaults.kitchenStartMs)}, brunch {fmtTime(ev.defaults.targetMs)}, Relaxed pace (×{ev.defaults.pace.toFixed(2)} on hands-on work). Night before: French toast prep (20–25 min).
+        </p>
+      )}
       <h2>Baseline schedule</h2>
       {baseline ? (
         <table className="simple">
@@ -167,7 +208,7 @@ export function PrintCookbook({ baseline }: { baseline: Plan | null }) {
                   <td>{pt.endMs ? fmtTime(pt.endMs) : ''}</td>
                   <td>{t.title}</td>
                   <td>{dishName(t.dish)}</td>
-                  <td>{t.oven ? `Oven ${t.oven.tempF}°F` : pt.cookware.length ? pt.cookware.join(', ') : t.attention === 'active' ? 'Counter' : ''}</td>
+                  <td>{t.oven ? `Oven${t.oven.id ? ` ${t.oven.id}` : ''} ${t.oven.tempF}°F` : pt.cookware.length ? pt.cookware.join(', ') : t.attention === 'active' ? 'Counter' : ''}</td>
                 </tr>
               );
             })}
@@ -178,19 +219,19 @@ export function PrintCookbook({ baseline }: { baseline: Plan | null }) {
       )}
       <h2>Food safety</h2>
       <ul>
-        {FOOD_SAFETY.map((f) => (
+        {ev.foodSafety.map((f) => (
           <li key={f}>{f}</li>
         ))}
       </ul>
       <h2>Equipment</h2>
       <ul>
-        {EQUIPMENT_LIST.map((e) => (
+        {ev.equipmentList.map((e) => (
           <li key={e}>{e}</li>
         ))}
       </ul>
-      {ORDER.map((id) => (
+      {ev.recipeOrder.map((id) => (
         <section className="print-recipe" key={id}>
-          <h2>{DISHES.find((d) => d.id === id)!.name}</h2>
+          <h2>{ev.dishes.find((d) => d.id === id)!.name}</h2>
           <RecipeBody dishId={id} checks={{}} print />
         </section>
       ))}

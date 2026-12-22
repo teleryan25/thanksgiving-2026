@@ -5,12 +5,15 @@
  * checks and settings live beside the log and are NOT touched by undo (except timers that the
  * undone event itself created or cancelled).
  */
-import { COOKWARE, DISHES, TASKS } from './recipes';
+import { defaultCookware, getEvent, isEventId, ovenRacks, resolveTasks, helperWindow, type EventDef, type EventId } from './events';
+import type { TaskDef } from './model';
 import { runningEnds, type PlanInput, type PlanSettings, type TaskProgress } from './scheduler';
-import { DEFAULT_KITCHEN_START, DEFAULT_TARGET, DEFAULT_TURKEY_ETA, MINUTE } from './time';
+import { MINUTE, fmtTime } from './time';
 import { ackTimer, cancelTimer, createTimer, extendTimer, timerStatus, type Timer } from './timers';
 
-export const STATE_VERSION = 2;
+export const STATE_VERSION = 3;
+/** Domain default (bare API calls and legacy data). The app always passes an event explicitly. */
+export const LEGACY_EVENT: EventId = 'thanksgiving-2026';
 
 interface EvBase {
   id: string;
@@ -18,7 +21,7 @@ interface EvBase {
 }
 export type CookEvent =
   | (EvBase & { type: 'start'; taskId: string; cookware?: string[]; timerIds?: string[] })
-  | (EvBase & { type: 'complete'; taskId: string; note?: string; earlyConfirmed?: boolean; safetyConfirmed?: boolean; cancelledTimerIds?: string[] })
+  | (EvBase & { type: 'complete'; taskId: string; note?: string; earlyConfirmed?: boolean; safetyConfirmed?: boolean; cancelledTimerIds?: string[]; startedAt?: number })
   | (EvBase & { type: 'skip'; taskId: string; unsafeConfirmed?: boolean; reason?: string })
   | (EvBase & { type: 'extend'; taskId: string; min: number; timerIds?: string[] })
   | (EvBase & { type: 'delay'; taskId: string; min: number })
@@ -33,10 +36,29 @@ export interface Settings extends PlanSettings {
   sound: boolean;
   vibration: boolean;
   wakeLock: boolean;
+  /** Pace factor for hands-on work (planning assumption). */
+  pace: number;
+  ovens: Record<string, boolean>;
+  /** On-demand drinks to plan groceries for. */
+  latteCount: number;
+  coffeeCount: number;
+  /** A second person explicitly volunteered to make drinks. */
+  drinkHelper: boolean;
+  /** Ignore observed pace data from before this instant. */
+  paceHistoryResetAt?: number;
+  /** The cook dismissed the observed-pace suggestion at this instant. */
+  paceSuggestionDismissedAt?: number;
+}
+
+export interface DrinkLog {
+  id: string;
+  at: number;
+  kind: string;
 }
 
 export interface CookState {
   version: number;
+  eventId: EventId;
   namespace: 'live' | 'sim';
   createdAt: number;
   seq: number;
@@ -46,25 +68,34 @@ export interface CookState {
   shopping: Record<string, boolean>;
   recipeChecks: Record<string, boolean>;
   settings: Settings;
+  /** On-demand drinks made (not plan events; not touched by plan undo). */
+  drinks: DrinkLog[];
   /** Simulation only: virtual clock. */
   simNow?: number;
 }
 
-export function defaultSettings(): Settings {
+export function defaultSettings(ev: EventDef = getEvent(LEGACY_EVENT)): Settings {
   return {
     burners: 4,
-    cookware: Object.fromEntries(COOKWARE.map((c) => [c.id, true])),
+    cookware: defaultCookware(ev),
     helperCarvesTurkey: false,
     hotRoom: false,
     sound: false,
     vibration: false,
     wakeLock: false,
+    pace: ev.defaults.pace,
+    ovens: Object.fromEntries(ev.ovens.map((o) => [o.id, true])),
+    latteCount: ev.onDemand.some((t) => t.id === 'latte') ? 6 : 0,
+    coffeeCount: ev.onDemand.some((t) => t.id === 'coffee') ? 4 : 0,
+    drinkHelper: false,
   };
 }
 
-export function initialState(namespace: 'live' | 'sim', now: number): CookState {
+export function initialState(namespace: 'live' | 'sim', now: number, eventId: EventId = LEGACY_EVENT): CookState {
+  const ev = getEvent(eventId);
   return {
     version: STATE_VERSION,
+    eventId: ev.id,
     namespace,
     createdAt: now,
     seq: 0,
@@ -73,9 +104,15 @@ export function initialState(namespace: 'live' | 'sim', now: number): CookState 
     timers: [],
     shopping: {},
     recipeChecks: {},
-    settings: defaultSettings(),
-    ...(namespace === 'sim' ? { simNow: DEFAULT_KITCHEN_START } : {}),
+    settings: defaultSettings(ev),
+    drinks: [],
+    ...(namespace === 'sim' ? { simNow: ev.defaults.kitchenStartMs } : {}),
   };
+}
+
+/** The paced, variant-resolved task list for this state's event and kitchen setup. */
+export function tasksOf(state: Pick<CookState, 'eventId' | 'settings'>): TaskDef[] {
+  return resolveTasks(getEvent(state.eventId), state.settings);
 }
 
 // ───────────────────────────── Derivation ─────────────────────────────
@@ -88,12 +125,13 @@ export interface Derived {
   paused: boolean;
 }
 
-export function derive(events: CookEvent[]): Derived {
+export function derive(events: CookEvent[], eventId: EventId = LEGACY_EVENT): Derived {
+  const ev = getEvent(eventId);
   const progress: Record<string, TaskProgress> = {};
   const p = (id: string) => (progress[id] ??= {});
-  let targetMs = DEFAULT_TARGET;
-  let turkeyEtaMs = DEFAULT_TURKEY_ETA;
-  let kitchenStartMs = DEFAULT_KITCHEN_START;
+  let targetMs = ev.defaults.targetMs;
+  let turkeyEtaMs = ev.defaults.turkeyEtaMs ?? ev.defaults.targetMs;
+  let kitchenStartMs = ev.defaults.kitchenStartMs;
   let paused = false;
   for (const e of events) {
     switch (e.type) {
@@ -103,7 +141,7 @@ export function derive(events: CookEvent[]): Derived {
         break;
       case 'complete': {
         const x = p(e.taskId);
-        x.startedAt ??= e.at;
+        x.startedAt ??= e.startedAt ?? e.at;
         x.completedAt = e.at;
         break;
       }
@@ -140,10 +178,12 @@ export function derive(events: CookEvent[]): Derived {
 }
 
 export function planInputFrom(state: CookState, nowMs: number): PlanInput {
-  const d = derive(state.events);
+  const ev = getEvent(state.eventId);
+  const d = derive(state.events, ev.id);
+  const legacy = ev.id === LEGACY_EVENT;
   return {
-    tasks: TASKS,
-    dishes: DISHES,
+    tasks: tasksOf(state),
+    dishes: ev.dishes,
     progress: d.progress,
     nowMs,
     kitchenStartMs: d.kitchenStartMs,
@@ -155,7 +195,20 @@ export function planInputFrom(state: CookState, nowMs: number): PlanInput {
       cookware: state.settings.cookware,
       helperCarvesTurkey: state.settings.helperCarvesTurkey,
       hotRoom: state.settings.hotRoom,
+      ...(legacy ? {} : { pace: state.settings.pace, ovens: state.settings.ovens }),
     },
+    ...(legacy
+      ? {}
+      : {
+          ovenRacks: ovenRacks(ev),
+          ...(ev.defaults.nightReleaseMs != null ? { nightReleaseMs: ev.defaults.nightReleaseMs, morningReleaseMs: d.kitchenStartMs } : {}),
+          overrunMode: ev.overrunMode,
+          ...(ev.exposureWarnMin != null ? { exposureWarnMin: ev.exposureWarnMin } : {}),
+          acceptableLateMin: ev.defaults.acceptableLateMin,
+          safetyFirst: true,
+          mealLabel: ev.meal,
+          ...(helperWindow(ev, state.settings.cookware, d.targetMs) ? { helperWindow: helperWindow(ev, state.settings.cookware, d.targetMs)! } : {}),
+        }),
   };
 }
 
@@ -163,7 +216,7 @@ export function planInputFrom(state: CookState, nowMs: number): PlanInput {
 
 export type Action =
   | { type: 'start'; taskId: string; cookware?: string[] }
-  | { type: 'complete'; taskId: string; earlyConfirmed?: boolean; safetyConfirmed?: boolean; note?: string }
+  | { type: 'complete'; taskId: string; earlyConfirmed?: boolean; safetyConfirmed?: boolean; note?: string; retroactiveAt?: number }
   | { type: 'skip'; taskId: string; unsafeConfirmed?: boolean; reason?: string }
   | { type: 'extend'; taskId: string; min: number }
   | { type: 'delay'; taskId: string; min: number }
@@ -184,7 +237,9 @@ export type Action =
   | { type: 'settings'; patch: Partial<Settings> }
   | { type: 'reset'; scope: 'progress' | 'all' }
   | { type: 'sim/set'; ms: number }
-  | { type: 'sim/expireTimers' };
+  | { type: 'sim/expireTimers' }
+  | { type: 'drink/log'; kind: string }
+  | { type: 'drink/remove'; id: string };
 
 export class ActionError extends Error {}
 
@@ -193,11 +248,6 @@ export interface Result {
   message?: string;
 }
 
-const taskDef = (id: string) => {
-  const t = TASKS.find((x) => x.id === id);
-  if (!t) throw new ActionError(`Unknown task ${id}`);
-  return t;
-};
 
 /**
  * Pure reducer. `now` is injected (live or simulated clock). Unsafe operations require an
@@ -206,7 +256,14 @@ const taskDef = (id: string) => {
 export function reduce(state: CookState, action: Action, now: number): Result {
   let seq = state.seq;
   const nextId = (prefix: string) => `${prefix}-${state.namespace}-${++seq}`;
-  const d = derive(state.events);
+  const ev = getEvent(state.eventId);
+  const TASKS = tasksOf(state);
+  const taskDef = (id: string) => {
+    const t = TASKS.find((x) => x.id === id);
+    if (!t) throw new ActionError(ev.allTaskIds.has(id) ? `"${id}" is not part of the current kitchen setup (check Settings → equipment).` : `Unknown task ${id}`);
+    return t;
+  };
+  const d = derive(state.events, ev.id);
   const push = (e: CookEvent, extra: Partial<CookState> = {}, message?: string): Result => ({
     state: { ...state, ...extra, seq, events: [...state.events, e] },
     ...(message ? { message } : {}),
@@ -221,6 +278,8 @@ export function reduce(state: CookState, action: Action, now: number): Result {
         const dp = d.progress[dep.id];
         const ok = dp?.completedAt != null || (dp?.skippedAt != null && dep.soft);
         if (!ok && !dep.soft) throw new ActionError(`Finish "${taskDef(dep.id).title}" first.`);
+        if (dep.lag && dp?.completedAt != null && now < dp.completedAt + dep.lag * MINUTE)
+          throw new ActionError(`"${taskDef(dep.id).title}" needs at least ${dep.lag} minutes before this step — wait until ${fmtTime(dp.completedAt + dep.lag * MINUTE)}. It is never shortened to make the time.`);
       }
       const timers: Timer[] = [];
       if (t.timer && t.duration.min > 0) timers.push(createTimer({ id: nextId('tmr'), label: `${t.timer}`, startMs: now, minutes: t.duration.min + (pr?.extensions ?? []).reduce((a, x) => a + x.min, 0), taskId: t.id }));
@@ -232,6 +291,14 @@ export function reduce(state: CookState, action: Action, now: number): Result {
       const t = taskDef(action.taskId);
       const pr = d.progress[t.id];
       if (pr?.completedAt != null || pr?.skippedAt != null) throw new ActionError(`${t.title} is already ${pr.completedAt != null ? 'done' : 'skipped'}.`);
+      const retro = action.retroactiveAt;
+      if (retro != null) {
+        if (t.phase !== 'night') throw new ActionError('Only night-before tasks can be recorded as done earlier.');
+        if (!(retro <= now)) throw new ActionError('That time is in the future.');
+        if ((t.safety || t.confirm) && !action.safetyConfirmed) throw new ActionError(t.safety ? `Confirm ${t.safety.what} reached ${t.safety.tempF}°F.` : `Confirm: ${t.confirm}.`);
+        const startedAt = retro - t.duration.nominal * MINUTE;
+        return push({ type: 'complete', id: nextId('ev'), at: retro, startedAt, taskId: t.id, ...(action.safetyConfirmed ? { safetyConfirmed: true } : {}), note: 'recorded afterwards', cancelledTimerIds: [] });
+      }
       if (t.attention !== 'external' && pr?.startedAt == null) throw new ActionError(`Start "${t.title}" before marking it done.`);
       if ((t.safety || t.confirm) && !action.safetyConfirmed) throw new ActionError(t.safety ? `Confirm ${t.safety.what} reached ${t.safety.tempF}°F.` : `Confirm: ${t.confirm}.`);
       if (pr?.startedAt != null && t.enforceMin) {
@@ -306,6 +373,7 @@ export function reduce(state: CookState, action: Action, now: number): Result {
     case 'setTurkeyEta':
       return push({ type: 'setTurkeyEta', id: nextId('ev'), at: now, ms: action.ms });
     case 'setKitchenStart':
+      if (ev.defaults.earliestStartMs != null && action.ms < ev.defaults.earliestStartMs) throw new ActionError(`The kitchen does not start before ${fmtTime(ev.defaults.earliestStartMs)} for ${ev.short}.`);
       return push({ type: 'setKitchenStart', id: nextId('ev'), at: now, ms: action.ms });
     case 'undo': {
       const last = state.events[state.events.length - 1];
@@ -318,7 +386,7 @@ export function reduce(state: CookState, action: Action, now: number): Result {
           const { cancelledAt: _c, cancelReason: _r, ...rest } = x;
           return rest;
         });
-      const label = describeEvent(last);
+      const label = describeEvent(last, ev.id);
       return {
         state: { ...state, seq, events: state.events.slice(0, -1), undone: [...state.undone, { event: last, undoneAt: now }].slice(-50), timers },
         message: `Undid: ${label}. This only changes the plan — nothing physical was reversed.`,
@@ -345,10 +413,22 @@ export function reduce(state: CookState, action: Action, now: number): Result {
     case 'settings': {
       const patch = action.patch;
       if (patch.burners != null && !(Number.isInteger(patch.burners) && patch.burners >= 1 && patch.burners <= 8)) throw new ActionError('Burners must be 1–8.');
-      return { state: { ...state, settings: { ...state.settings, ...patch, cookware: { ...state.settings.cookware, ...(patch.cookware ?? {}) } } } };
+      if (patch.pace != null && !(patch.pace >= 0.8 && patch.pace <= 2)) throw new ActionError('Pace must be between ×0.8 and ×2.');
+      for (const k of ['latteCount', 'coffeeCount'] as const) if (patch[k] != null && !(Number.isInteger(patch[k]) && patch[k]! >= 0 && patch[k]! <= 12)) throw new ActionError('Drink counts must be 0–12.');
+      return {
+        state: {
+          ...state,
+          settings: { ...state.settings, ...patch, cookware: { ...state.settings.cookware, ...(patch.cookware ?? {}) }, ovens: { ...state.settings.ovens, ...(patch.ovens ?? {}) } },
+        },
+      };
     }
+    case 'drink/log':
+      if (!ev.onDemand.some((t) => t.id === action.kind)) throw new ActionError('Unknown drink.');
+      return { state: { ...state, seq, drinks: [...state.drinks, { id: nextId('drk'), at: now, kind: action.kind }] } };
+    case 'drink/remove':
+      return { state: { ...state, drinks: state.drinks.filter((x) => x.id !== action.id) } };
     case 'reset': {
-      const fresh = initialState(state.namespace, now);
+      const fresh = initialState(state.namespace, now, state.eventId);
       if (action.scope === 'progress')
         return { state: { ...fresh, shopping: state.shopping, recipeChecks: state.recipeChecks, settings: state.settings, seq }, message: 'Cooking progress and timers reset. Shopping checks and settings kept.' };
       return { state: { ...fresh, seq }, message: 'Everything reset.' };
@@ -362,13 +442,14 @@ export function reduce(state: CookState, action: Action, now: number): Result {
   }
 }
 
-export function describeEvent(e: CookEvent): string {
-  const title = 'taskId' in e ? (TASKS.find((t) => t.id === e.taskId)?.title ?? e.taskId) : '';
+export function describeEvent(e: CookEvent, eventId: EventId = LEGACY_EVENT): string {
+  const ev = getEvent(eventId);
+  const title = 'taskId' in e ? (ev.allTaskIds.has(e.taskId) ? (findTitle(ev, e.taskId) ?? e.taskId) : e.taskId) : '';
   switch (e.type) {
     case 'start':
       return `Started "${title}"`;
     case 'complete':
-      return `Finished "${title}"`;
+      return e.startedAt != null ? `Recorded "${title}" as done earlier` : `Finished "${title}"`;
     case 'skip':
       return `Skipped "${title}"`;
     case 'extend':
@@ -382,7 +463,7 @@ export function describeEvent(e: CookEvent): string {
     case 'resume':
       return 'Resumed guidance';
     case 'setTarget':
-      return 'Changed dinner target';
+      return `Changed ${ev.meal.toLowerCase()} target`;
     case 'setTurkeyEta':
       return 'Changed turkey ETA';
     case 'setKitchenStart':
@@ -392,15 +473,23 @@ export function describeEvent(e: CookEvent): string {
 
 // ───────────────────────────── Validation ─────────────────────────────
 
+function findTitle(ev: EventDef, id: string): string | undefined {
+  for (const t of ev.variantTasks({ cookware: defaultCookware(ev), ovens: {} })) if (t.id === id) return t.title;
+  const alts: Record<string, boolean>[] = [{ wireRack2: false }, { steamerBasket: true }];
+  for (const extra of alts) for (const t of ev.variantTasks({ cookware: { ...defaultCookware(ev), ...extra }, ovens: {} })) if (t.id === id) return t.title;
+  return undefined;
+}
+
 const isNum = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
 const isStr = (x: unknown): x is string => typeof x === 'string';
-const TASK_IDS = new Set(TASKS.map((t) => t.id));
 
-export function isEvent(x: unknown): x is CookEvent {
+export function isEvent(x: unknown, eventId: EventId = LEGACY_EVENT): x is CookEvent {
   if (!x || typeof x !== 'object') return false;
+  const ids = getEvent(eventId).allTaskIds;
   const e = x as Record<string, unknown>;
   if (!isStr(e.id) || !isNum(e.at) || !isStr(e.type)) return false;
-  const task = () => isStr(e.taskId) && TASK_IDS.has(e.taskId);
+  if (e.startedAt !== undefined && !isNum(e.startedAt)) return false;
+  const task = () => isStr(e.taskId) && ids.has(e.taskId);
   switch (e.type) {
     case 'start':
     case 'complete':
@@ -423,22 +512,37 @@ export function isEvent(x: unknown): x is CookEvent {
   }
 }
 
-export function sanitizeSettings(x: unknown): Settings {
-  const d = defaultSettings();
+export function sanitizeSettings(x: unknown, eventId: EventId = LEGACY_EVENT): Settings {
+  const d = defaultSettings(getEvent(eventId));
   if (!x || typeof x !== 'object') return d;
   const s = x as Record<string, unknown>;
   const bool = (k: keyof Settings) => (typeof s[k] === 'boolean' ? (s[k] as boolean) : (d[k] as boolean));
-  const cw: Record<string, boolean> = { ...d.cookware };
-  if (s.cookware && typeof s.cookware === 'object') for (const [k, v] of Object.entries(s.cookware)) if (k in cw && typeof v === 'boolean') cw[k] = v;
+  const flags = (src: unknown, base: Record<string, boolean>) => {
+    const out = { ...base };
+    if (src && typeof src === 'object') for (const [k, v] of Object.entries(src)) if (k in out && typeof v === 'boolean') out[k] = v;
+    return out;
+  };
+  const int = (v: unknown, lo: number, hi: number, dflt: number) => (Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi ? (v as number) : dflt);
   return {
-    burners: Number.isInteger(s.burners) && (s.burners as number) >= 1 && (s.burners as number) <= 8 ? (s.burners as number) : d.burners,
-    cookware: cw,
+    burners: int(s.burners, 1, 8, d.burners),
+    cookware: flags(s.cookware, d.cookware),
     helperCarvesTurkey: bool('helperCarvesTurkey'),
     hotRoom: bool('hotRoom'),
     sound: bool('sound'),
     vibration: bool('vibration'),
     wakeLock: bool('wakeLock'),
+    pace: isNum(s.pace) && s.pace >= 0.8 && s.pace <= 2 ? s.pace : d.pace,
+    ovens: flags(s.ovens, d.ovens),
+    latteCount: int(s.latteCount, 0, 12, d.latteCount),
+    coffeeCount: int(s.coffeeCount, 0, 12, d.coffeeCount),
+    drinkHelper: bool('drinkHelper'),
+    ...(isNum(s.paceHistoryResetAt) ? { paceHistoryResetAt: s.paceHistoryResetAt } : {}),
+    ...(isNum(s.paceSuggestionDismissedAt) ? { paceSuggestionDismissedAt: s.paceSuggestionDismissedAt } : {}),
   };
+}
+
+export function isEventIdOf(x: unknown): x is EventId {
+  return isEventId(x);
 }
 
 export function sanitizeFlags(x: unknown): Record<string, boolean> {

@@ -2,9 +2,9 @@
 
 export type VolumeUnit = 'tsp' | 'tbsp' | 'cup';
 export type WeightUnit = 'oz' | 'lb';
-export type CountUnit = 'each' | 'head' | 'clove' | 'pinch';
+export type CountUnit = 'each' | 'head' | 'clove' | 'pinch' | 'sprig';
 export type Unit = VolumeUnit | WeightUnit | CountUnit;
-export type Dimension = 'volume' | 'weight' | 'count:each' | 'count:head' | 'count:clove' | 'count:pinch';
+export type Dimension = 'volume' | 'weight' | 'count:each' | 'count:head' | 'count:clove' | 'count:pinch' | 'count:sprig';
 
 export interface Qty {
   amount: number;
@@ -21,6 +21,7 @@ const TO_BASE: Record<Unit, number> = {
   head: 1,
   clove: 1,
   pinch: 1,
+  sprig: 1,
 };
 
 export function dimensionOf(u: Unit): Dimension {
@@ -60,6 +61,7 @@ function round6(n: number): number {
 
 const FRACTIONS: [number, string][] = [
   [0, ''],
+  [1 / 16, '1/16'],
   [1 / 8, '1/8'],
   [1 / 4, '1/4'],
   [1 / 3, '1/3'],
@@ -91,6 +93,7 @@ const UNIT_LABEL: Record<Unit, [string, string]> = {
   head: ['head', 'heads'],
   clove: ['clove', 'cloves'],
   pinch: ['pinch', 'pinches'],
+  sprig: ['sprig', 'sprigs'],
 };
 
 export function fmtQty(q: Qty): string {

@@ -1,5 +1,13 @@
 import type { Dish, DishId, Ingredient, ShopCategory, Step, TaskDef, Usage } from './model';
 import { DISHES, INGREDIENTS, SHOP_GROUPS, TASKS } from './recipes';
+
+/** Ingredient/dish/shop-group catalog an audit runs against (default: Thanksgiving). */
+export interface AuditCatalog {
+  ingredients: Ingredient[];
+  dishes: Dish[];
+  shopGroups: Record<string, { name: string; category: Ingredient['category']; note: string }>;
+}
+export const TG_CATALOG: AuditCatalog = { ingredients: INGREDIENTS, dishes: DISHES, shopGroups: SHOP_GROUPS };
 import { addTo, dimensionOf, fmtQty, fmtTotals, toBase, type QtyTotals } from './units';
 
 /** Render a step's text with exact quantities substituted for `{n}` placeholders. */
@@ -7,7 +15,7 @@ export function renderStep(step: Step): string {
   return step.text.replace(/\{(\d+)\}/g, (_, n: string) => {
     const use = step.uses?.[Number(n)];
     if (!use?.qty) return `{${n}?}`;
-    return fmtQty(use.qty);
+    return use.alt ? `${fmtQty(use.qty)} (${use.alt})` : fmtQty(use.qty);
   });
 }
 
@@ -47,7 +55,7 @@ const sameTotals = (a: QtyTotals, b: QtyTotals) => {
 };
 
 /** Each dish's declared ingredient lines must equal the sum of its task step consumption, per ingredient and purpose. */
-export function reconcileDishes(dishes: Dish[] = DISHES, tasks: TaskDef[] = TASKS): string[] {
+export function reconcileDishes(dishes: Dish[] = DISHES, tasks: TaskDef[] = TASKS, ingredients: Ingredient[] = INGREDIENTS): string[] {
   const issues: string[] = [];
   const cons = consumption(tasks);
   for (const d of dishes) {
@@ -55,7 +63,7 @@ export function reconcileDishes(dishes: Dish[] = DISHES, tasks: TaskDef[] = TASK
     for (const l of d.lines) for (const p of l.parts) if (p.ing !== l.ing) issues.push(`${d.id}: line ${l.ing} contains part for ${p.ing}`);
     const used = sumByKey(cons.filter((c) => c.dish === d.id));
     // Bring-along items (turkey, bread) have no consuming step by design.
-    const brought = new Set(d.lines.filter((l) => INGREDIENTS.find((i) => i.id === l.ing)?.broughtBy).map((l) => l.ing));
+    const brought = new Set(d.lines.filter((l) => ingredients.find((i) => i.id === l.ing)?.broughtBy).map((l) => l.ing));
     for (const [k, v] of declared) {
       if (brought.has(k.split('|')[0]!)) continue;
       const got = used.get(k);
@@ -67,20 +75,28 @@ export function reconcileDishes(dishes: Dish[] = DISHES, tasks: TaskDef[] = TASK
   return issues;
 }
 
-/** Prep mentions (e.g. "dice 6 oz onion") must match the amount later consumed in that dish. */
+/**
+ * Prep mentions (e.g. "dice 6 oz onion") must match the amount later consumed in that dish. A prep usage
+ * with the generic purpose 'prep' is compared with everything that dish consumes of that ingredient;
+ * a prep usage with a specific purpose is compared only with consumption for that same purpose.
+ */
 export function prepConsistency(tasks: TaskDef[] = TASKS): string[] {
   const issues: string[] = [];
   const all = allUsages(tasks);
   const groups = new Map<string, { prep: QtyTotals; used: QtyTotals; hasPrep: boolean }>();
+  const purposeKeys = new Set(all.filter((x) => x.prep && x.purpose !== 'prep').map((x) => `${x.dish}|${x.ing}|${x.purpose}`));
   for (const x of all) {
     if (!x.qty || x.optional) continue;
-    const k = `${x.dish}|${x.ing}`;
-    const g = groups.get(k) ?? { prep: {}, used: {}, hasPrep: false };
-    if (x.prep) {
-      addTo(g.prep, x.qty);
-      g.hasPrep = true;
-    } else addTo(g.used, x.qty);
-    groups.set(k, g);
+    const keys = x.prep ? [x.purpose === 'prep' ? `${x.dish}|${x.ing}` : `${x.dish}|${x.ing}|${x.purpose}`] : [`${x.dish}|${x.ing}`, `${x.dish}|${x.ing}|${x.purpose}`];
+    for (const k of keys) {
+      if (!x.prep && k.split('|').length === 3 && !purposeKeys.has(k)) continue;
+      const g = groups.get(k) ?? { prep: {}, used: {}, hasPrep: false };
+      if (x.prep) {
+        addTo(g.prep, x.qty);
+        g.hasPrep = true;
+      } else addTo(g.used, x.qty);
+      groups.set(k, g);
+    }
   }
   for (const [k, g] of groups) if (g.hasPrep && !sameTotals(g.prep, g.used)) issues.push(`${k}: prep says ${fmtTotals(g.prep)} but recipe consumes ${fmtTotals(g.used)}`);
   return issues;
@@ -96,9 +112,9 @@ export interface IngredientTotal {
   dishes: DishId[];
 }
 
-export function ingredientTotals(tasks: TaskDef[] = TASKS): Map<string, IngredientTotal> {
+export function ingredientTotals(tasks: TaskDef[] = TASKS, cat: AuditCatalog = TG_CATALOG): Map<string, IngredientTotal> {
   const m = new Map<string, IngredientTotal>();
-  for (const ing of INGREDIENTS) m.set(ing.id, { ing, required: {}, upTo: {}, optional: [], toTaste: false, dishes: [] });
+  for (const ing of cat.ingredients) m.set(ing.id, { ing, required: {}, upTo: {}, optional: [], toTaste: false, dishes: [] });
   for (const x of consumption(tasks)) {
     const t = m.get(x.ing);
     if (!t) continue;
@@ -112,7 +128,7 @@ export function ingredientTotals(tasks: TaskDef[] = TASKS): Map<string, Ingredie
     }
   }
   // Brought items: attribute dishes from lines.
-  for (const d of DISHES) for (const l of d.lines) {
+  for (const d of cat.dishes) for (const l of d.lines) {
     const t = m.get(l.ing);
     if (t && t.ing.broughtBy && !t.dishes.includes(d.id)) {
       t.dishes.push(d.id);
@@ -169,10 +185,10 @@ export function auditAgainstExpected(tasks: TaskDef[] = TASKS): AuditCheck[] {
 }
 
 /** Unit/form checks: every usage unit allowed for its ingredient; drained items never mixed with raw. */
-export function unitIssues(tasks: TaskDef[] = TASKS, dishes: Dish[] = DISHES): string[] {
+export function unitIssues(tasks: TaskDef[] = TASKS, dishes: Dish[] = DISHES, ingredients: Ingredient[] = INGREDIENTS): string[] {
   const issues: string[] = [];
   const check = (x: Usage, where: string) => {
-    const ing = INGREDIENTS.find((i) => i.id === x.ing);
+    const ing = ingredients.find((i) => i.id === x.ing);
     if (!ing) return issues.push(`${where}: unknown ingredient ${x.ing}`);
     if (x.qty && !ing.units.includes(x.qty.unit)) issues.push(`${where}: ${x.ing} measured in ${x.qty.unit}, allowed ${ing.units.join('/')}`);
     if (x.qty) {
@@ -207,16 +223,50 @@ export interface ShoppingItem {
   name: string;
   category: ShopCategory;
   amount: string;
+  /** Optional on-demand extras (e.g. drinks), listed separately from the meal amount. */
+  extras?: string;
+  /** Purchase/package advice (planning estimate). */
+  buy?: string;
+  /** Local-availability flag to check before shopping. */
+  sourcing?: string;
   optional: string[];
   toTaste: boolean;
   dishes: DishId[];
   note?: string;
 }
 
-export const CATEGORY_ORDER: ShopCategory[] = ['Produce', 'Meat', 'Dairy & Eggs', 'Bakery', 'Canned & Jarred', 'Frozen', 'Baking & Pantry', 'Spices & Seasonings'];
+export const CATEGORY_ORDER: ShopCategory[] = ['Produce', 'Meat', 'Dairy & Eggs', 'Bakery', 'Canned & Jarred', 'Frozen', 'Baking & Pantry', 'Spices & Seasonings', 'Beverages', 'Supplies'];
 
-export function shoppingList(tasks: TaskDef[] = TASKS): { groups: { category: ShopCategory; items: ShoppingItem[] }[]; brought: ShoppingItem[] } {
-  const totals = ingredientTotals(tasks);
+export interface ShoppingOptions {
+  /** On-demand drink templates (per-drink usages) and how many of each to plan for. */
+  onDemand?: { task: TaskDef; count: number; label: string }[];
+}
+
+export function shoppingList(tasks: TaskDef[] = TASKS, cat: AuditCatalog = TG_CATALOG, opts: ShoppingOptions = {}): { groups: { category: ShopCategory; items: ShoppingItem[] }[]; brought: ShoppingItem[] } {
+  const totals = ingredientTotals(tasks, cat);
+  const drinkTotals = new Map<string, QtyTotals>();
+  const drinkLabels = new Map<string, Set<string>>();
+  const drinkOptional = new Map<string, string[]>();
+  for (const { task, count: n, label } of opts.onDemand ?? []) {
+    if (!(n > 0)) continue;
+    for (const x of consumption([task])) {
+      const tot = totals.get(x.ing)!;
+      if (!tot.dishes.includes(x.dish)) tot.dishes.push(x.dish);
+      if (!x.qty) {
+        if (x.optional) drinkOptional.set(x.ing, [...(drinkOptional.get(x.ing) ?? []), `optional — ${x.purpose} (${n} ${label})`]);
+        continue;
+      }
+      const scaled = { amount: x.qty.amount * n, unit: x.qty.unit };
+      if (x.optional) {
+        drinkOptional.set(x.ing, [...(drinkOptional.get(x.ing) ?? []), `up to ${fmtQty(scaled)} — ${x.purpose} (${n} ${label})`]);
+        continue;
+      }
+      const t = drinkTotals.get(x.ing) ?? {};
+      addTo(t, scaled);
+      drinkTotals.set(x.ing, t);
+      drinkLabels.set(x.ing, (drinkLabels.get(x.ing) ?? new Set()).add(`${n} ${label}`));
+    }
+  }
   const items = new Map<string, ShoppingItem>();
   const brought: ShoppingItem[] = [];
   for (const t of totals.values()) {
@@ -226,18 +276,22 @@ export function shoppingList(tasks: TaskDef[] = TASKS): { groups: { category: Sh
       name: t.ing.name,
       category: t.ing.category,
       amount: [t.ing.form === 'drained' ? `${amount} drained` : amount, Object.keys(t.upTo).length ? `(includes up to ${fmtTotals(t.upTo)})` : ''].filter(Boolean).join(' '),
-      optional: t.optional.map((o) => `${o.qty} optional — ${o.purpose} (${o.dish})`),
+      optional: [...t.optional.map((o) => `${o.qty} optional — ${o.purpose} (${o.dish})`), ...(drinkOptional.get(t.ing.id) ?? [])],
       toTaste: t.toTaste,
       dishes: t.dishes,
       note: t.ing.shopNote,
+      ...(drinkTotals.has(t.ing.id) ? { extras: `up to ${fmtTotals(drinkTotals.get(t.ing.id)!)} for ${[...drinkLabels.get(t.ing.id)!].join(' + ')} (on demand, optional)` } : {}),
+      ...(t.ing.buy ? { buy: t.ing.buy } : {}),
+      ...(t.ing.sourcing ? { sourcing: t.ing.sourcing } : {}),
     };
+    if (t.ing.noShop) continue;
     if (t.ing.broughtBy) {
       brought.push({ ...base, note: `Brought by ${t.ing.broughtBy}` });
       continue;
     }
     if (t.dishes.length === 0) continue;
     if (t.ing.shopAs) {
-      const g = SHOP_GROUPS[t.ing.shopAs]!;
+      const g = cat.shopGroups[t.ing.shopAs]!;
       const ex = items.get(t.ing.shopAs) ?? { key: t.ing.shopAs, name: g.name, category: g.category, amount: '', optional: [], toTaste: false, dishes: [], note: g.note };
       ex.amount = [ex.amount, `${amount} ${t.ing.name.toLowerCase()}`].filter(Boolean).join(' + ');
       for (const d of t.dishes) if (!ex.dishes.includes(d)) ex.dishes.push(d);
@@ -245,7 +299,8 @@ export function shoppingList(tasks: TaskDef[] = TASKS): { groups: { category: Sh
       continue;
     }
     if (t.ing.id === 'eggs' && t.ing.inventory) base.note = `Have ${fmtQty(t.ing.inventory)}; recipe uses all 4 (2 stuffing + 2 beaten for sweet potato, 1/2 egg left over)`;
-    if (t.ing.id === 'butter') base.note = `≈ ${((t.required.volume ?? 0) / 24).toFixed(2)} sticks — buy 4 sticks`;
+    if (t.ing.id === 'butter' && !t.ing.buy) base.note = `≈ ${((t.required.volume ?? 0) / 24).toFixed(2)} sticks — buy 4 sticks`;
+    if (base.amount === '' && t.optional.length && !drinkTotals.has(t.ing.id)) base.amount = 'optional';
     items.set(base.key, base);
   }
   const groups = CATEGORY_ORDER.map((category) => ({
@@ -256,13 +311,13 @@ export function shoppingList(tasks: TaskDef[] = TASKS): { groups: { category: Sh
 }
 
 /** Ingredient lines for a dish's recipe card, with quantities rendered. */
-export function recipeCardLines(d: Dish): { name: string; parts: string[] }[] {
+export function recipeCardLines(d: Dish, ingredients: Ingredient[] = INGREDIENTS): { name: string; parts: string[] }[] {
   return d.lines.map((l) => {
-    const ing = INGREDIENTS.find((i) => i.id === l.ing);
+    const ing = ingredients.find((i) => i.id === l.ing);
     return {
       name: ing?.name ?? l.ing,
       parts: l.parts.map((p) => {
-        const amt = p.qty ? fmtQty(p.qty) : '';
+        const amt = p.qty ? `${fmtQty(p.qty)}${p.alt ? ` (${p.alt})` : ''}` : '';
         const pre = p.upTo ? 'up to ' : '';
         const tags = [p.optional ? 'optional' : '', p.toTaste ? 'to taste' : ''].filter(Boolean).join(', ');
         return [`${pre}${amt}`.trim(), p.toTaste ? '' : `(${p.purpose})`, tags ? `[${tags}]` : ''].filter(Boolean).join(' ');

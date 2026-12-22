@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import type { Plan } from '../domain/scheduler';
-import type { CookState } from '../domain/state';
-import { DEFAULT_KITCHEN_START, MINUTE, fmtDay, fmtDuration, fmtMinutes, fmtTime } from '../domain/time';
+import { derive, type CookState } from '../domain/state';
+import { MINUTE, fmtDay, fmtDuration, fmtMinutes, fmtTime } from '../domain/time';
 import { activeTimers } from '../domain/timers';
 import { Sheet, TaskActions, TaskHeader, TaskMeta, TaskSteps, TimerCard, dishName, taskDef, type Dispatch } from './common';
+import { currentEvent, currentTasks } from './eventContext';
+import { DrinksPanel, NightPrepCard } from './Extras';
 
 interface Props {
   plan: Plan;
@@ -19,11 +21,14 @@ export function CookTab({ plan, state, now, dispatch, toast, paused, mode }: Pro
   const [selected, setSelected] = useState<string | null>(null);
   const [picker, setPicker] = useState(false);
   const [newTimer, setNewTimer] = useState({ label: '', min: '' });
+  const ev = currentEvent();
+  const kitchenStart = derive(state.events, ev.id).kitchenStartMs;
+  const nightTasks = currentTasks().filter((t) => t.phase === 'night' && plan.tasks[t.id]?.status !== 'done' && plan.tasks[t.id]?.status !== 'skipped');
   const timers = activeTimers(state.timers, now);
   const running = plan.order.filter((id) => plan.tasks[id]!.status === 'running');
   const focusId = plan.recommended ?? running.find((id) => taskDef(id).attention === 'active') ?? null;
   const upcoming = plan.order.filter((id) => plan.tasks[id]!.status === 'scheduled' && id !== focusId).slice(0, 6);
-  const beforeEvent = mode === 'live' && now < DEFAULT_KITCHEN_START - 30 * MINUTE && state.events.length === 0;
+  const beforeEvent = mode === 'live' && now < kitchenStart - 30 * MINUTE && !state.events.some((e) => e.type === 'start');
   const startable = plan.order.filter((id) => plan.tasks[id]!.startableNow);
 
   return (
@@ -31,10 +36,22 @@ export function CookTab({ plan, state, now, dispatch, toast, paused, mode }: Pro
       <div>
         {beforeEvent && (
           <div className="card warn" data-testid="before-event">
-            <b>Cooking starts {fmtDay(DEFAULT_KITCHEN_START)} at {fmtTime(DEFAULT_KITCHEN_START)}</b> — in {fmtMinutes((DEFAULT_KITCHEN_START - now) / MINUTE)}. The plan below is ready. Rehearse with
-            Simulation in Settings (⚙).
+            <b>
+              {ev.emoji} {ev.name}: cooking starts {fmtDay(kitchenStart)} at {fmtTime(kitchenStart)}
+            </b>{' '}
+            — in {fmtMinutes((kitchenStart - now) / MINUTE)}. The plan below is ready. Rehearse with Simulation in Settings (⚙).
+            {ev.planningNotes.length > 0 && (
+              <ul className="plain small" style={{ marginBottom: 0 }}>
+                {ev.planningNotes.map((n) => (
+                  <li key={n}>{n}</li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
+        {nightTasks.map((t) => (
+          <NightPrepCard key={t.id} def={t} plan={plan} now={now} dispatch={dispatch} toast={toast} />
+        ))}
         {paused && (
           <div className="card warn">
             <b>Guidance paused.</b> Timers keep running. The plan assumes you are not working.{' '}
@@ -87,7 +104,9 @@ export function CookTab({ plan, state, now, dispatch, toast, paused, mode }: Pro
         ) : (
           <div className="card" data-testid="now-card">
             {plan.progress.done === plan.progress.total ? (
-              <h2>Everything is done. Enjoy dinner! 🦃</h2>
+              <h2>
+                Everything is done. Enjoy {ev.meal.toLowerCase()}! {ev.emoji}
+              </h2>
             ) : plan.next ? (
               <>
                 <div className="section-title" style={{ marginTop: 0 }}>
@@ -207,6 +226,8 @@ export function CookTab({ plan, state, now, dispatch, toast, paused, mode }: Pro
           </p>
         </div>
 
+        {ev.onDemand.length > 0 && <DrinksPanel state={state} now={now} dispatch={dispatch} />}
+
         <div className="section-title">Coming up</div>
         <div className="card" data-testid="upcoming">
           {upcoming.length === 0 && <p className="muted">Nothing else planned.</p>}
@@ -219,7 +240,7 @@ export function CookTab({ plan, state, now, dispatch, toast, paused, mode }: Pro
                 <div className="grow">
                   <b>{d.title}</b>
                   <div className="small muted">
-                    {dishName(d.dish)} · {d.attention === 'active' ? 'hands-on' : d.attention === 'periodic' ? 'check-ins' : 'hands-off'} · {d.duration.nominal} min
+                    {dishName(d.dish)} · {d.attention === 'active' ? 'hands-on' : d.attention === 'periodic' ? 'check-ins' : 'hands-off'} · {Math.round((pt.endMs! - pt.startMs!) / MINUTE)} min planned
                   </div>
                 </div>
               </button>

@@ -1,7 +1,7 @@
 {
-  "name": "Thanksgiving Command Center",
-  "short_name": "Thanksgiving",
-  "description": "Guided Thanksgiving cooking plan, timers, recipes and shopping list.",
+  "name": "Holiday Command Center",
+  "short_name": "Holiday CC",
+  "description": "Guided holiday cooking plans (Christmas Brunch, Thanksgiving), timers, recipes and shopping lists.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

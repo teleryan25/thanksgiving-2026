@@ -2,8 +2,10 @@
  * Deterministic resource- and dependency-aware scheduler.
  *
  * Resources: one cook (hands-on minutes, capacity 1), N burners, cookware items (capacity 1, with
- * any-of alternatives), one oven with 2 rack slots at a single temperature. Oven temperature phases
- * are explicit transition tasks in the dependency graph, so two temperatures can never overlap.
+ * any-of alternatives: sheet pans, wire racks, microwave, skillets…), and one or more independently
+ * controlled ovens, each with its own rack slots at a single temperature. Oven temperature phases are
+ * explicit transition tasks (per oven) in the dependency graph, so one oven never needs two
+ * temperatures; a preheat reserves only its own oven.
  * Attention: active tasks reserve the cook for their whole duration; passive/periodic tasks reserve
  * only lead, tail and checkpoint minutes.
  *
@@ -20,9 +22,11 @@
  *      sweep. The best score wins: unschedulable tasks ≫ dinner time ≫ exposure near the food-safety
  *      limit ≫ total room-temperature exposure ≫ hold time.
  * Durations are never planned below their minimum. A running task past its planned end is projected
- * to end at "now + 1 min" until the cook confirms completion — a timer never completes a task.
+ * to end at "now + 1 min" (overrunMode 'minute') or by a realistic remaining-time step that does not
+ * creep every minute (overrunMode 'realistic') until the cook confirms completion — a timer never
+ * completes a task. Dependencies may carry a minimum lag (e.g. a 4-hour refrigerated soak).
  */
-import type { Dish, TaskDef } from './model';
+import type { Dep, Dish, TaskDef } from './model';
 import { ACCEPTABLE_LATE_MIN, MINUTE, fmtTime } from './time';
 
 export interface TaskProgress {
@@ -44,6 +48,10 @@ export interface PlanSettings {
   helperCarvesTurkey: boolean;
   /** Room above 90°F: 1-hour food safety limit instead of 2. */
   hotRoom: boolean;
+  /** Pace factor applied to hands-on minutes (1 = recipe baseline). Applied when tasks are resolved, not here. */
+  pace?: number;
+  /** oven id → available. Missing = available. */
+  ovens?: Record<string, boolean>;
 }
 
 export interface PlanInput {
@@ -58,6 +66,25 @@ export interface PlanInput {
   settings: PlanSettings;
   /** Previous plan's start times (stability hint): kept unless a new plan is clearly better. */
   hint?: Record<string, number>;
+  /** Rack slots per oven id (default { main: 2 }). */
+  ovenRacks?: Record<string, number>;
+  /** If set, non-night tasks are released no earlier than this (the morning start). */
+  morningReleaseMs?: number;
+  /** If set, night-phase tasks are released no earlier than this (the evening before). */
+  nightReleaseMs?: number;
+  /** How an overdue running task is projected. Default 'minute' (now + 1 min). */
+  overrunMode?: 'minute' | 'realistic';
+  /** Warn (level 'warn') when projected room-temperature exposure reaches this many minutes. */
+  exposureWarnMin?: number;
+  acceptableLateMin?: number;
+  /** Resources available only inside a time window: id → [fromMs, toMs]. */
+  wareWindows?: Record<string, [number, number]>;
+  /** A second person (owner 'helper' tasks) is available only in this window: [fromMs, toMs]. */
+  helperWindow?: [number, number];
+  /** Meal word for messages ("Dinner", "Brunch"). */
+  mealLabel?: string;
+  /** Safety-first scoring: exposure beyond the limit outweighs any lateness (default false = legacy weights). */
+  safetyFirst?: boolean;
 }
 
 export type PlanStatus = 'done' | 'running' | 'scheduled' | 'blocked' | 'skipped' | 'unschedulable';
@@ -69,7 +96,11 @@ export interface PlannedTask {
   endMs: number | null;
   /** Earliest acceptable end (minimum duration, never shortened). */
   minEndMs: number | null;
+  /** Running and past its planned end: the projected end is an estimate, not a fact. */
+  overrunEstimate?: boolean;
   cook: [number, number][];
+  /** The helper's hands-on intervals (owner 'helper' tasks). */
+  helper?: [number, number][];
   cookware: string[];
   rack?: 0 | 1 | 'both';
   checkpoints: { id: string; label: string; text: string; atMs: number; done: boolean; due: boolean }[];
@@ -114,16 +145,47 @@ export interface Plan {
   overdue: string[];
   warnings: Warning[];
   exposures: DishExposure[];
-  oven: { taskId: string; rack: 0 | 1 | 'both'; startMs: number; endMs: number; tempF: number; transition: boolean }[];
+  oven: { taskId: string; ovenId: string; rack: 0 | 1 | 'both'; startMs: number; endMs: number; tempF: number; transition: boolean }[];
   burners: { taskId: string; startMs: number; endMs: number; lane: number }[];
   progress: { done: number; total: number };
   strategy: string;
+  stats: PlanStats;
+}
+
+export interface PlanStats {
+  /** First planned/actual task start and last finish. */
+  startMs: number | null;
+  finishMs: number | null;
+  /** Hands-on cook minutes in the plan (pace applied) and the same tasks at recipe-baseline pace. */
+  activeMin: number;
+  activeRawMin: number;
+  /** activeMin / (serve time − kitchen start), whole morning. */
+  utilization: number;
+  /** Hands-on share of [kitchen start, serve − 30 min) — before the final service window. */
+  utilizationPre: number;
+  /** Minutes in [kitchen start, serve time) when the cook has nothing scheduled. */
+  idleMin: number;
+  /** Largest idle block before the last 30 minutes (usable flex). */
+  flexMin: number;
+  /** Cumulative usable slack: the cook's idle stretches of ≥ 5 minutes before the last 15 minutes. */
+  slackMin: number;
+  /** Minutes of hands-on work scheduled on the night before. */
+  nightActiveMin: number;
+  /** Hands-on minutes assigned to the helper (not counted in activeMin). */
+  helperMin: number;
 }
 
 const HORIZON = 36 * 60;
+const DEFAULT_OVEN = 'main';
+export const ovenIdOf = (def: TaskDef): string => def.oven?.id ?? DEFAULT_OVEN;
+const lagOf = (d: Dep) => d.lag ?? 0;
 const WINDOWS = [45, 75, 105, 150, 210, Number.POSITIVE_INFINITY];
 const SAMPLES = 60;
 const TOP_K = 3;
+/** Safety-first plans: hill-climbing steps over per-unit release windows and priorities. */
+const CLIMB_STEPS = 80;
+/** Late plans: random samples per candidate serve time. */
+const LATE_SAMPLES = 16;
 /** Score margin (≈ 2 min of acceptable lateness) a new plan must beat the previous one by. */
 const STABILITY_SLACK = 600;
 const SEED = 20261126;
@@ -175,13 +237,22 @@ interface Unit {
 
 class Profile {
   cook: Int16Array;
+  helper: Int16Array;
   burners: Int16Array;
-  oven: Int16Array;
+  ovens = new Map<string, Int16Array>();
   ware = new Map<string, Int16Array>();
   constructor(public h: number) {
     this.cook = new Int16Array(h);
+    this.helper = new Int16Array(h);
     this.burners = new Int16Array(h);
-    this.oven = new Int16Array(h);
+  }
+  ovenArr(id: string): Int16Array {
+    let a = this.ovens.get(id);
+    if (!a) {
+      a = new Int16Array(this.h);
+      this.ovens.set(id, a);
+    }
+    return a;
   }
   wareArr(id: string): Int16Array {
     let a = this.ware.get(id);
@@ -194,8 +265,9 @@ class Profile {
   clone(): Profile {
     const p = new Profile(this.h);
     p.cook.set(this.cook);
+    p.helper.set(this.helper);
     p.burners.set(this.burners);
-    p.oven.set(this.oven);
+    for (const [k, v] of this.ovens) p.ovens.set(k, v.slice());
     for (const [k, v] of this.ware) p.ware.set(k, v.slice());
     return p;
   }
@@ -239,13 +311,19 @@ export function plan(input: PlanInput): Plan {
   const { tasks, progress, settings } = input;
   const nowMin = Math.floor(input.nowMs / MINUTE);
   const anyStarted = tasks.some((t) => progress[t.id]?.startedAt != null || progress[t.id]?.completedAt != null);
-  const O = anyStarted ? nowMin : Math.max(nowMin, Math.floor(input.kitchenStartMs / MINUTE));
+  const nightPending = input.nightReleaseMs != null && tasks.some((t) => t.phase === 'night' && progress[t.id]?.completedAt == null && progress[t.id]?.skippedAt == null);
+  const firstRelease = nightPending ? Math.min(input.nightReleaseMs!, input.kitchenStartMs) : input.kitchenStartMs;
+  const O = anyStarted ? nowMin : Math.max(nowMin, Math.floor(firstRelease / MINUTE));
+  const ACCEPT = input.acceptableLateMin ?? ACCEPTABLE_LATE_MIN;
+  const racksOf = (id: string) => input.ovenRacks?.[id] ?? 2;
   const rel = (ms: number) => Math.floor(ms / MINUTE) - O;
   const relCeil = (ms: number) => Math.ceil(ms / MINUTE) - O;
   const abs = (r: number) => (O + r) * MINUTE;
   const now = nowMin - O; // ≤ 0
   const planStart = Math.max(0, now);
   const targetRel = rel(input.targetMs);
+  /** Serve time the releases/priorities are planned against (the target, or the achievable time when late). */
+  let tgtRel = targetRel;
   const turkeyRel = rel(input.turkeyEtaMs);
 
   const byId = new Map(tasks.map((t) => [t.id, t]));
@@ -292,8 +370,14 @@ export function plan(input: PlanInput): Plan {
       const reqEnd = relCeil(ends.reqEnd);
       w.start = s;
       w.minEnd = reqEnd;
-      w.overdue = Math.max(nomEnd, reqEnd) <= now;
-      w.end = Math.max(nomEnd, reqEnd, now + 1);
+      const planned = Math.max(nomEnd, reqEnd);
+      w.overdue = planned <= now;
+      if (w.overdue && input.overrunMode === 'realistic' && def.attention !== 'external') {
+        // Step the estimate forward in realistic chunks (≈20% of the task, ≥2 min) instead of
+        // creeping one minute at a time; the cook can override with Extend.
+        const step = Math.max(2, Math.ceil(0.2 * Math.max(1, planned - s)));
+        w.end = planned + step * (Math.floor((now - planned) / step) + 1);
+      } else w.end = Math.max(nomEnd, reqEnd, now + 1);
       w.chosen = p.cookwareUsed ?? [];
     }
     W.set(def.id, w);
@@ -320,6 +404,7 @@ export function plan(input: PlanInput): Plan {
           if (!alts.some((a) => settings.cookware[a] !== false)) r = `Needs ${alts.join(' or ')} (marked unavailable in Settings)`;
         }
       if (!r && (w.def.burners ?? 0) > settings.burners) r = `Needs ${w.def.burners} burners`;
+      if (!r && w.def.oven && settings.ovens?.[ovenIdOf(w.def)] === false) r = `Needs oven ${ovenIdOf(w.def)} (marked unavailable in Settings)`;
     }
     memo.set(id, r);
     return r;
@@ -345,22 +430,28 @@ export function plan(input: PlanInput): Plan {
     for (const t of tasks) visit(t.id);
   }
   const live = (w: Work) => w.status !== 'skipped' && w.status !== 'blocked';
-  for (const id of [...topo].reverse()) {
-    const w = W.get(id)!;
-    const ss = (succ.get(id) ?? []).map((s) => W.get(s)!).filter(live);
-    w.lf = ss.length ? Math.min(...ss.map((s) => s.lf - s.dNom)) : targetRel;
-    if (w.def.final) w.lf = Math.min(w.lf, targetRel);
-    if (w.def.preferDoneBeforeDinner != null) w.lf = Math.min(w.lf, targetRel - w.def.preferDoneBeforeDinner);
-    w.ls = w.lf - w.dNom;
-  }
+  const computeLatest = () => {
+    for (const id of [...topo].reverse()) {
+      const w = W.get(id)!;
+      const ss = (succ.get(id) ?? []).map((s) => W.get(s)!).filter(live);
+      const lagTo = (s: Work) => lagOf(s.def.deps.find((d) => d.id === id)!);
+      w.lf = ss.length ? Math.min(...ss.map((s) => s.lf - s.dNom - lagTo(s))) : tgtRel;
+      if (w.def.final) w.lf = Math.min(w.lf, tgtRel);
+      if (w.def.preferDoneBeforeDinner != null) w.lf = Math.min(w.lf, tgtRel - w.def.preferDoneBeforeDinner);
+      w.ls = w.lf - w.dNom;
+    }
+  };
+  computeLatest();
 
   // ── Reservations ──
-  const cookIntervalsFor = (w: Work): [number, number][] => {
-    if (!w.cookOwner || w.start == null || w.end == null) return [];
+  const isHelper = (w: Work) => w.def.owner === 'helper';
+  const cookIntervalsFor = (w: Work, person: 'cook' | 'helper' = 'cook'): [number, number][] => {
+    if ((person === 'cook' ? !w.cookOwner : !isHelper(w)) || w.start == null || w.end == null) return [];
     const s = w.start;
     const e = w.end;
     const def = w.def;
     if (w.status !== 'running') return cookPattern(def, s, e - s, true);
+    if (person === 'helper' && def.attention === 'active') return Math.max(s, now) < e ? [[Math.max(s, now), e]] : [];
     const out: [number, number][] = [];
     const done = progress[def.id]?.checkpointsDone ?? {};
     if (def.attention === 'active') out.push([Math.max(s, now), e]);
@@ -381,12 +472,24 @@ export function plan(input: PlanInput): Plan {
     const def = w.def;
     for (let m = a; m < b; m++) {
       if (def.burners) p.burners[m]! += sign * def.burners;
-      if (def.oven) p.oven[m]! += sign * def.oven.slots;
+      if (def.oven) p.ovenArr(ovenIdOf(def))[m]! += sign * def.oven.slots;
       for (const c of w.chosen) p.wareArr(c)[m]! += sign;
     }
     for (const [ca, cb] of cookIntervalsFor(w)) for (let m = Math.max(0, ca); m < Math.min(HORIZON, cb); m++) p.cook[m]! += sign;
+    for (const [ca, cb] of cookIntervalsFor(w, 'helper')) for (let m = Math.max(0, ca); m < Math.min(HORIZON, cb); m++) p.helper[m]! += sign;
   };
   const base = new Profile(HORIZON);
+  if (input.helperWindow) {
+    const a = rel(input.helperWindow[0]);
+    const b = relCeil(input.helperWindow[1]);
+    for (let m = 0; m < HORIZON; m++) if (m < a || m >= b) base.helper[m]! += 1;
+  } else base.helper.fill(1);
+  for (const [id, [from, to]] of Object.entries(input.wareWindows ?? {})) {
+    const arr = base.wareArr(id);
+    const a = rel(from);
+    const b = relCeil(to);
+    for (let m = 0; m < HORIZON; m++) if (m < a || m >= b) arr[m]! += 1;
+  }
   for (const w of W.values()) if (w.status === 'running') reserve(base, w, 1);
   if (input.paused) base.cook[planStart]! += 1;
 
@@ -396,11 +499,15 @@ export function plan(input: PlanInput): Plan {
     if (s < 0 || e > HORIZON) return null;
     const def = w.def;
     for (const [a, b] of cookPattern(def, s, w.dNom, w.cookOwner)) for (let m = a; m < b; m++) if (m >= HORIZON || p.cook[m]! > 0) return null;
-    if (def.burners || def.oven)
+    if (def.owner === 'helper') for (const [a, b] of cookPattern(def, s, w.dNom, true)) for (let m = a; m < b; m++) if (m >= HORIZON || p.helper[m]! > 0) return null;
+    if (def.burners || def.oven) {
+      const ov = def.oven ? p.ovenArr(ovenIdOf(def)) : null;
+      const cap = def.oven ? racksOf(ovenIdOf(def)) : 0;
       for (let m = s; m < e; m++) {
         if (def.burners && p.burners[m]! + def.burners > settings.burners) return null;
-        if (def.oven && p.oven[m]! + def.oven.slots > 2) return null;
+        if (ov && ov[m]! + def.oven!.slots > cap) return null;
       }
+    }
     const chosen: string[] = [];
     for (const req of def.cookware ?? []) {
       const alts = (Array.isArray(req) ? req : [req]).filter((a) => settings.cookware[a] !== false);
@@ -474,9 +581,15 @@ export function plan(input: PlanInput): Plan {
   // Food-safety release: a dish's first cooked perishable must not finish so early that, even
   // with the remaining heating steps, it would exceed (limit − 15 min) before the target dinner.
   const limitMin = settings.hotRoom ? 60 : 120;
+  /** Exposure above this is penalized (warn level); the hard release bound keeps a 15-minute margin to the limit. */
+  const softLimit = input.exposureWarnMin != null ? Math.min(input.exposureWarnMin, limitMin - 30) : limitMin - 15;
+  const hardMargin = limitMin - (input.safetyFirst ? 5 : 15);
   const safeRelease = new Map<string, number>();
+  const computeSafeRelease = () => {
+  safeRelease.clear();
   for (const dish of input.dishes) {
-    if (!dish.exposure || dish.exposure.until || !dish.serveHot) continue;
+    if (!dish.exposure || dish.exposure.until || dish.exposure.fridge?.length) continue;
+    if (!dish.serveHot && !input.safetyFirst) continue;
     for (const f of dish.exposure.from) {
       const fw = W.get(f);
       if (!fw || fw.status !== 'scheduled') continue;
@@ -489,9 +602,17 @@ export function plan(input: PlanInput): Plan {
       };
       walk(f);
       const heatAfter = tasks.filter((t) => t.dish === dish.id && t.heating && desc.has(t.id)).reduce((a, t) => a + W.get(t.id)!.dNom, 0);
-      safeRelease.set(f, targetRel - (limitMin - 15) - heatAfter - fw.dNom);
+      safeRelease.set(f, tgtRel - hardMargin - heatAfter - fw.dNom);
     }
   }
+  };
+  computeSafeRelease();
+  const refreshUnitLatest = () => {
+    for (const u of units) {
+      u.ls = Math.min(...u.members.map((m, i) => m.ls - u.offsets[i]!));
+      u.lf = u.ls + u.dur;
+    }
+  };
   // Prerequisites of an orphan follower (e.g. warm cream for mash once potatoes are boiling).
   const feeders = new Set<Unit>();
   for (const u of orphanFollower)
@@ -502,10 +623,13 @@ export function plan(input: PlanInput): Plan {
       }
   const baseRelease = (w: Work): number => {
     let r = Math.max(planStart, safeRelease.get(w.def.id) ?? Number.NEGATIVE_INFINITY);
-    if (w.def.finishWithinOfDinner != null) r = Math.max(r, targetRel - w.def.finishWithinOfDinner - w.dNom);
+    if (w.def.finishWithinOfDinner != null) r = Math.max(r, tgtRel - w.def.finishWithinOfDinner - w.dNom);
     const nb = progress[w.def.id]?.notBefore;
     if (nb != null) r = Math.max(r, relCeil(nb));
     if (w.def.release === 'turkeyEta') r = Math.max(r, turkeyRel);
+    if (w.def.phase === 'night') {
+      if (input.nightReleaseMs != null) r = Math.max(r, relCeil(input.nightReleaseMs));
+    } else if (input.morningReleaseMs != null) r = Math.max(r, relCeil(input.morningReleaseMs));
     return r;
   };
   const depEnd = (id: string): number | null => {
@@ -547,7 +671,7 @@ export function plan(input: PlanInput): Plan {
         if (d.soft && !live(W.get(d.id)!)) continue; // ordering-only link to something that won't happen
         const e = depEnd(d.id);
         if (e == null) return null;
-        t = Math.max(t, e - u.offsets[i]!);
+        t = Math.max(t, e + lagOf(d) - u.offsets[i]!);
       }
     }
     return t;
@@ -571,7 +695,7 @@ export function plan(input: PlanInput): Plan {
       for (const s of succ.get(m.def.id) ?? []) {
         if (unitOf.get(s) === u) continue;
         const sw = W.get(s)!;
-        if (sw.start != null && sw.status === 'scheduled') le = Math.min(le, sw.start);
+        if (sw.start != null && sw.status === 'scheduled') le = Math.min(le, sw.start - lagOf(sw.def.deps.find((d) => d.id === m.def.id)!));
       }
       ls = Math.min(ls, le - u.offsets[i]! - m.dNom);
     });
@@ -748,7 +872,13 @@ export function plan(input: PlanInput): Plan {
     // Food is served at the later of "everything ready" and the target — finishing early is not a win.
     const dinner = Math.max(targetRel, finals.length ? Math.max(...finals.map((w) => w.end!)) : planStart);
     let hold = 0;
-    for (const w of finals) if (input.dishes.find((d) => d.id === w.def.dish)?.serveHot) hold += Math.max(0, dinner - w.end!);
+    let holdBad = 0;
+    for (const w of finals) {
+      const dish = input.dishes.find((d) => d.id === w.def.dish);
+      if (!dish?.serveHot) continue;
+      hold += Math.max(0, dinner - w.end!);
+      holdBad += Math.max(0, dinner - w.end! - dish.holdOkMin);
+    }
     let exposure = 0;
     let over = 0;
     let overHard = 0;
@@ -764,8 +894,15 @@ export function plan(input: PlanInput): Plan {
         if (hw.start == null || hw.end == null) continue;
         total -= Math.max(0, Math.min(dinner, hw.end) - Math.max(from, hw.start));
       }
+      for (const [a, b] of dish.exposure.fridge ?? []) {
+        const aw = W.get(a);
+        const bs = (Array.isArray(b) ? b : [b]).map((x) => W.get(x)).filter((x): x is Work => !!x && live(x));
+        if (aw?.end == null || !live(aw) || !bs.length || bs.some((x) => x.start == null)) continue;
+        const bStart = Math.min(...bs.map((x) => x.start!));
+        total -= Math.max(0, Math.min(dinner, bStart) - Math.max(from, aw.end));
+      }
       exposure += Math.max(0, total);
-      over += Math.max(0, total - limit + 10);
+      over += Math.max(0, total - (input.safetyFirst ? softLimit : limit - 10));
       overHard += Math.max(0, total - limit);
     }
     const unsched = pending.filter((w) => w.status === 'unschedulable').length;
@@ -774,18 +911,25 @@ export function plan(input: PlanInput): Plan {
     // Score (lower is better): unschedulable ≫ lateness beyond the acceptable window ≫ exposure
     // the acceptable window; 1 min over the limit ≈ 66 min late within the window; then exposure, hold.
     const late = dinner - targetRel;
-    const lateBad = Math.max(0, late - ACCEPTABLE_LATE_MIN);
-    const score = unsched * 1e9 + overHard * 2e4 + lateBad * 1e5 + late * 300 + over * 100 + exposure * 10 + hold;
+    const lateBad = Math.max(0, late - ACCEPT);
+    const score = unsched * 1e9 + overHard * (input.safetyFirst ? 1e7 : 2e4) + lateBad * 1e5 + late * 300 + over * 100 + exposure * 10 + hold + (input.safetyFirst ? holdBad * 60 : 0);
     return { starts, dinner, score, label };
   };
 
-  const run = (win: (u: Unit) => number, order: OrderKey, label: string, minRelease?: (u: Unit) => number | undefined): Snapshot => {
+  const run = (win: (u: Unit) => number, order: OrderKey, label: string, minRelease?: (u: Unit) => number | undefined, replay = false): Snapshot => {
     resetPending(win, minRelease);
     const p = base.clone();
     forwardList(p);
+    // Replay of the previous plan: keep every task at its promised time where it still fits; do not
+    // re-justify (which would slide just-in-time work later on every re-plan and leak time).
+    if (replay) return snapshot(label);
     const finals = finalsOf();
-    const D = Math.max(targetRel, finals.length ? Math.max(...finals.map((w) => w.end!)) : planStart);
+    const D = Math.max(tgtRel, finals.length ? Math.max(...finals.map((w) => w.end!)) : planStart);
     const nowUnits = units.filter((u) => u.start === planStart && u.members.some((m) => m.cookOwner && m.def.attention !== 'external'));
+    // Already late (safety-first events): there is no slack to hold hot food for, so do not right-shift
+    // work toward the late serve time — that defers it on every re-plan while the cook stands idle.
+    // Hard release bounds (food safety, "no earlier than" limits, eggs last) still apply.
+    if (input.safetyFirst && D > targetRel && anyStarted) return snapshot(label);
     backwardJustify(p, D, order);
     forwardJustifyAsap(p);
     backwardJustify(p, D, order);
@@ -804,6 +948,14 @@ export function plan(input: PlanInput): Plan {
         placeUnit(p, u, cur, curCh);
       }
     return snapshot(label);
+  };
+
+  const retarget = (t: number) => {
+    if (t === tgtRel) return;
+    tgtRel = t;
+    computeLatest();
+    refreshUnitLatest();
+    computeSafeRelease();
   };
 
   let best = null as Snapshot | null;
@@ -849,10 +1001,12 @@ export function plan(input: PlanInput): Plan {
         const h = hintStart(u);
         if (h != null) prioNoise.set(u, h - u.ls);
       }
-      hinted = run(() => Number.POSITIVE_INFINITY, 'chain', 'previous', (u) => {
-        const h = hintStart(u);
-        return h != null && u.timing === 'jit' ? h : undefined;
-      });
+      hinted = input.safetyFirst
+        ? run(() => Number.POSITIVE_INFINITY, 'chain', 'previous', (u) => hintStart(u) ?? undefined, true)
+        : run(() => Number.POSITIVE_INFINITY, 'chain', 'previous', (u) => {
+            const h = hintStart(u);
+            return h != null && u.timing === 'jit' ? h : undefined;
+          });
       pool.push({ snap: hinted, order: 'chain', wins: null, win: Number.POSITIVE_INFINITY, noise: new Map(prioNoise) });
     }
     pool.sort((x, y) => x.snap.score - y.snap.score);
@@ -891,6 +1045,82 @@ export function plan(input: PlanInput): Plan {
       }
       if (local.score < best!.score) best = local;
     }
+    // Safety-first: a short deterministic hill-climb from the best candidate. Each step perturbs one hot-food
+    // unit's release window or one unit's priority and keeps the change only if the score improves.
+    if (input.safetyFirst && jitUnits.length) {
+      const src = pool.find((c) => c.snap === best) ?? pool[0]!;
+      const wins = new Map<Unit, number>(jitUnits.map((u) => [u, src.wins?.get(u) ?? src.win]));
+      const noise = new Map<Unit, number>(units.map((u) => [u, src.noise.get(u) ?? 0]));
+      const rndC = mulberry32(SEED + 99);
+      const evalCur = () => {
+        prioNoise.clear();
+        for (const [u, n] of noise) prioNoise.set(u, n);
+        return run((u) => wins.get(u) ?? Number.POSITIVE_INFINITY, src.order, `${src.snap.label}+climb`);
+      };
+      let cur = evalCur();
+      if (cur.score < best!.score) best = cur;
+      for (let i = 0; i < CLIMB_STEPS; i++) {
+        const byWin = rndC() < 0.5;
+        const u = byWin ? jitUnits[Math.floor(rndC() * jitUnits.length)]! : units[Math.floor(rndC() * units.length)]!;
+        const old = byWin ? wins.get(u)! : noise.get(u)!;
+        if (byWin) wins.set(u, WINDOWS[Math.floor(rndC() * WINDOWS.length)]!);
+        else noise.set(u, old + Math.floor(rndC() * 61) - 30);
+        const snap = evalCur();
+        if (snap.score < cur.score) {
+          cur = snap;
+          if (snap.score < best!.score) best = snap;
+        } else if (byWin) wins.set(u, old);
+        else noise.set(u, old);
+      }
+    }
+    // Running late with safety-first scoring: search candidate serve times upward from the physical lower
+    // bound (now + the cook's remaining hands-on minutes), planning releases against each, so a late
+    // forecast is as early as is really achievable — never earlier than possible, never needlessly late.
+    if (input.safetyFirst && best!.dinner > targetRel && !(hinted && hinted.dinner <= best!.dinner && hinted.score <= best!.score + STABILITY_SLACK)) {
+      let cookLeft = 0;
+      for (const w of pending) cookLeft += cookPattern(w.def, 0, w.dNom, w.cookOwner).reduce((a, [x, y]) => a + y - x, 0);
+      const lb = Math.max(targetRel, planStart + cookLeft);
+      const rndL = mulberry32(SEED + 5);
+      for (let D = lb; D < best!.dinner; D += 10) {
+        retarget(D);
+        for (const order of ['chain', 'lf'] as OrderKey[])
+          for (const win of WINDOWS) {
+            prioNoise.clear();
+            const snap = run(() => win, order, `late/D+${D - targetRel}/${order}/W${win}`);
+            if (snap.score < best!.score) best = snap;
+          }
+        for (let i = 0; i < LATE_SAMPLES; i++) {
+          const wins = new Map<Unit, number>();
+          for (const u of jitUnits) wins.set(u, WINDOWS[Math.floor(rndL() * WINDOWS.length)]!);
+          prioNoise.clear();
+          for (const u of units) prioNoise.set(u, Math.floor(rndL() * 40) - 20);
+          const order: OrderKey = rndL() < 0.5 ? 'chain' : 'lf';
+          const snap = run((u) => wins.get(u) ?? Number.POSITIVE_INFINITY, order, `late/D+${D - targetRel}/sample`);
+          if (snap.score < best!.score) best = snap;
+        }
+      }
+    }
+    if (input.safetyFirst && best!.dinner > targetRel) {
+      for (let pass = 0; pass < 2 && best!.dinner > tgtRel; pass++) {
+        retarget(best!.dinner);
+        const rnd2 = mulberry32(SEED + 1 + pass);
+        for (const order of ['chain', 'lf'] as OrderKey[])
+          for (const win of WINDOWS) {
+            prioNoise.clear();
+            const snap = run(() => win, order, `retarget/${order}/W${win}`);
+            if (snap.score < best!.score) best = snap;
+          }
+        for (let i = 0; i < SAMPLES / 2; i++) {
+          const wins = new Map<Unit, number>();
+          for (const u of jitUnits) wins.set(u, WINDOWS[Math.floor(rnd2() * WINDOWS.length)]!);
+          prioNoise.clear();
+          for (const u of units) prioNoise.set(u, Math.floor(rnd2() * 40) - 20);
+          const order: OrderKey = rnd2() < 0.5 ? 'chain' : 'lf';
+          const snap = run((u) => wins.get(u) ?? Number.POSITIVE_INFINITY, order, `retarget/sample/${order}`);
+          if (snap.score < best!.score) best = snap;
+        }
+      }
+    }
     if (hinted && hinted.score <= best!.score + STABILITY_SLACK) best = hinted;
     prioNoise.clear();
     for (const [id, s] of best!.starts) {
@@ -910,22 +1140,29 @@ export function plan(input: PlanInput): Plan {
 
   // ── Startability now & blocker explanations ──
   const running = [...W.values()].filter((w) => w.status === 'running');
-  const usedNow = { burners: 0, oven: 0, ware: new Set<string>(), active: [] as Work[] };
+  const usedNow = { burners: 0, oven: new Map<string, number>(), ware: new Set<string>(), active: [] as Work[] };
   for (const w of running) {
     usedNow.burners += w.def.burners ?? 0;
-    usedNow.oven += w.def.oven?.slots ?? 0;
+    if (w.def.oven) usedNow.oven.set(ovenIdOf(w.def), (usedNow.oven.get(ovenIdOf(w.def)) ?? 0) + w.def.oven.slots);
     for (const c of w.chosen) usedNow.ware.add(c);
     if (w.def.attention === 'active' && w.cookOwner) usedNow.active.push(w);
   }
-  const ovenNowTemp = (() => {
-    const done = tasks.filter((t) => t.ovenTransitionTo != null && W.get(t.id)!.status === 'done').sort((a, b) => W.get(b.id)!.end! - W.get(a.id)!.end!);
+  const ovenNowTemp = (ovenId: string) => {
+    const done = tasks
+      .filter((t) => t.ovenTransitionTo != null && ovenIdOf(t) === ovenId && W.get(t.id)!.status === 'done')
+      .sort((a, b) => W.get(b.id)!.end! - W.get(a.id)!.end!);
     return done[0]?.ovenTransitionTo ?? null;
-  })();
+  };
+  const ovenLabel = (id: string) => (id === DEFAULT_OVEN ? 'Oven' : `Oven ${id}`);
   for (const w of W.values()) {
     if (w.status !== 'scheduled') continue;
     const b: string[] = [];
     for (const d of w.def.deps) {
       const dw = W.get(d.id)!;
+      if (dw.status === 'done' && d.lag && dw.end != null && abs(dw.end + d.lag) > input.nowMs) {
+        b.push(`"${dw.def.title}" needs until ${fmtTime(abs(dw.end + d.lag))} (minimum ${d.lag} min)`);
+        continue;
+      }
       if (dw.status === 'done' || dw.status === 'skipped' || (d.soft && dw.status === 'blocked')) continue;
       b.push(dw.status === 'running' ? `Waiting for "${dw.def.title}" (in progress)` : `Waiting for "${dw.def.title}"${dw.start != null ? ` (planned ${fmtTime(abs(dw.start))})` : ''}`);
     }
@@ -934,8 +1171,9 @@ export function plan(input: PlanInput): Plan {
     if (w.def.release === 'turkeyEta' && input.turkeyEtaMs > input.nowMs) b.push(`Turkey ETA ${fmtTime(input.turkeyEtaMs)}`);
     if (w.def.burners && usedNow.burners + w.def.burners > settings.burners) b.push(`All ${settings.burners} burners in use`);
     if (w.def.oven) {
-      if (usedNow.oven + w.def.oven.slots > 2) b.push('Oven racks full');
-      if (w.def.ovenTransitionTo == null && ovenNowTemp !== w.def.oven.tempF) b.push(`Oven not confirmed at ${w.def.oven.tempF}°F`);
+      const oid = ovenIdOf(w.def);
+      if ((usedNow.oven.get(oid) ?? 0) + w.def.oven.slots > racksOf(oid)) b.push(`${ovenLabel(oid)} racks full`);
+      if (w.def.ovenTransitionTo == null && ovenNowTemp(oid) !== w.def.oven.tempF) b.push(`${ovenLabel(oid)} not confirmed at ${w.def.oven.tempF}°F`);
     }
     for (const req of w.def.cookware ?? []) {
       const alts = (Array.isArray(req) ? req : [req]).filter((a) => settings.cookware[a] !== false);
@@ -964,7 +1202,9 @@ export function plan(input: PlanInput): Plan {
       startMs: w.status === 'skipped' ? null : startMs,
       endMs: w.status === 'skipped' ? null : endMs,
       minEndMs: w.minEnd != null && w.status !== 'done' ? abs(w.minEnd) : null,
+      ...(w.status === 'running' && w.overdue ? { overrunEstimate: true } : {}),
       cook: w.status === 'scheduled' || w.status === 'running' ? cookIntervalsFor(w).map(([a, b]) => [abs(a), abs(b)] as [number, number]) : [],
+      ...(isHelper(w) && (w.status === 'scheduled' || w.status === 'running') ? { helper: cookIntervalsFor(w, 'helper').map(([a, b]) => [abs(a), abs(b)] as [number, number]) } : {}),
       cookware: w.chosen,
       checkpoints: cps,
       blockers: w.blockers,
@@ -977,7 +1217,7 @@ export function plan(input: PlanInput): Plan {
   const dinnerMs = finalsOut.length ? Math.max(...finalsOut.map((t) => out[t.id]!.endMs!)) : null;
   const lateMin = dinnerMs == null ? 0 : Math.max(0, Math.round((dinnerMs - input.targetMs) / MINUTE));
   const anyBlockedFinal = tasks.some((t) => t.final && (out[t.id]!.status === 'blocked' || out[t.id]!.status === 'unschedulable'));
-  const status: Plan['status'] = anyBlockedFinal ? 'blocked' : lateMin === 0 ? 'on-target' : lateMin <= ACCEPTABLE_LATE_MIN ? 'acceptable' : 'late';
+  const status: Plan['status'] = anyBlockedFinal ? 'blocked' : lateMin === 0 ? 'on-target' : lateMin <= ACCEPT ? 'acceptable' : 'late';
   for (const t of finalsOut) if (dinnerMs != null) out[t.id]!.holdMin = Math.round((dinnerMs - out[t.id]!.endMs!) / MINUTE);
 
   const order = tasks.map((t) => t.id).sort((a, b) => (out[a]!.startMs ?? Infinity) - (out[b]!.startMs ?? Infinity) || W.get(a)!.idx - W.get(b)!.idx);
@@ -1001,8 +1241,10 @@ export function plan(input: PlanInput): Plan {
 
   // ── Warnings ──
   const warnings: Warning[] = [];
-  if (status === 'acceptable') warnings.push({ level: 'warn', code: 'late', text: `Dinner projected ${lateMin} min after target (within the ${ACCEPTABLE_LATE_MIN}-minute acceptable window).` });
-  if (status === 'late') warnings.push({ level: 'danger', code: 'late', text: `Dinner projected ${lateMin} min after target.` });
+  const MEAL = input.mealLabel ?? 'Dinner';
+  const meal = MEAL.toLowerCase();
+  if (status === 'acceptable') warnings.push({ level: 'warn', code: 'late', text: `${MEAL} projected ${lateMin} min after target (within the ${ACCEPT}-minute acceptable window).` });
+  if (status === 'late') warnings.push({ level: 'danger', code: 'late', text: `${MEAL} projected ${lateMin} min after target.` });
   if (usedNow.active.length > 1) warnings.push({ level: 'warn', code: 'cook-conflict', text: `Two hands-on tasks are running at once: ${usedNow.active.map((w) => w.def.title).join(' + ')}.` });
   if (usedNow.burners > settings.burners) warnings.push({ level: 'warn', code: 'burners', text: `More burners in use (${usedNow.burners}) than configured (${settings.burners}).` });
   for (const w of W.values()) {
@@ -1019,8 +1261,18 @@ export function plan(input: PlanInput): Plan {
           code: 'hold',
           taskId: t.id,
           dish: dish.id,
-          text: `${dish.short} ready ${hold} min before dinner — it will cool. Tent loosely with foil; it is not "held hot" unless you measure ≥140°F.`,
+          text: `${dish.short} ready ${hold} min before ${meal} — it will cool. Tent loosely with foil; it is not "held hot" unless you measure ≥140°F.`,
         });
+    }
+  for (const t of tasks)
+    if (t.phase === 'night' && (out[t.id]!.status === 'scheduled' || out[t.id]!.status === 'running') && input.nowMs >= input.kitchenStartMs - 12 * 60 * MINUTE) {
+      const lag = Math.max(0, ...tasks.flatMap((x) => x.deps.filter((d) => d.id === t.id).map((d) => d.lag ?? 0)));
+      warnings.push({
+        level: input.nowMs >= input.kitchenStartMs - 4 * 60 * MINUTE ? 'danger' : 'warn',
+        code: 'night-prep',
+        taskId: t.id,
+        text: `${t.title} is not recorded as done.${lag ? ` The next step needs at least ${Math.round(lag / 60)} hours after it — the plan waits rather than shortening that.` : ''} If you already did it, record it in the Cook tab.`,
+      });
     }
   if (out['turkey-arrive']?.status === 'scheduled' && input.turkeyEtaMs < input.nowMs)
     warnings.push({ level: 'warn', code: 'turkey', text: `Turkey ETA (${fmtTime(input.turkeyEtaMs)}) has passed. Update the ETA or mark it arrived.` });
@@ -1042,6 +1294,12 @@ export function plan(input: PlanInput): Plan {
       .map((t) => out[t.id]!)
       .filter((pt) => pt.startMs != null && pt.endMs != null && pt.status !== 'skipped')
       .map((pt) => [pt.startMs!, pt.endMs!] as [number, number]);
+    for (const [fa, fb] of dish.exposure.fridge ?? []) {
+      const x = out[fa];
+      const ys = (Array.isArray(fb) ? fb : [fb]).map((id) => out[id]).filter((y): y is PlannedTask => !!y && y.status !== 'skipped' && y.status !== 'blocked');
+      if (!x || x.endMs == null || x.status === 'skipped' || x.status === 'blocked' || !ys.length || ys.some((y) => y.startMs == null)) continue;
+      heat.push([x.endMs, Math.min(...ys.map((y) => y.startMs!))]);
+    }
     const exposed = (a: number, b: number) => {
       if (b <= a) return 0;
       let total = b - a;
@@ -1052,15 +1310,31 @@ export function plan(input: PlanInput): Plan {
     const soFar = Math.round(exposed(startMs, Math.min(untilMs, input.nowMs)));
     const refrigerateBy = dish.exposure.until ? null : untilMs + Math.max(0, limit - projected) * MINUTE;
     exposures.push({ dish: dish.id, name: dish.short, startMs, untilMs, soFarMin: soFar, projectedMin: projected, limitMin: limit, refrigerateByMs: refrigerateBy });
-    if (projected >= limit)
+    // Food past its limit must be discarded — refrigerating it later does not make it safe.
+    const discardAt = untilMs + (limit - projected) * MINUTE;
+    if (soFar >= limit)
+      warnings.push({
+        level: 'danger',
+        code: 'discard',
+        dish: dish.id,
+        text: `DISCARD ${dish.short}: it has been out of the fridge/heat about ${soFar} min — past the ${limit}-minute limit. Do not serve it or save it.`,
+      });
+    else if (projected >= limit)
       warnings.push({
         level: 'danger',
         code: 'exposure',
         dish: dish.id,
-        text: `${dish.short}: projected ${projected} min at room temperature before ${dish.exposure.until ? 'refrigeration' : 'dinner'} (limit ${limit}). Refrigerate it, then reheat to 165°F — or re-plan.`,
+        text: `${dish.short} will pass the ${limit}-minute limit at about ${fmtTime(discardAt)}, before ${dish.exposure.until ? 'it is refrigerated' : meal}. Serve it, refrigerate it, or hot-hold it (measured ≥140°F) before then — after that it must be discarded.`,
+      });
+    else if (input.exposureWarnMin != null && projected >= Math.min(input.exposureWarnMin, limit - 30))
+      warnings.push({
+        level: 'warn',
+        code: 'exposure',
+        dish: dish.id,
+        text: `${dish.short}: about ${projected} min out of the fridge/heat by serving (limit ${limit}). Refrigerate leftovers by ${fmtTime(discardAt)}; anything still out after that must be discarded. It only counts as held hot if you measure ≥140°F.`,
       });
     else if (dish.serveHot && projected >= limit / 2)
-      warnings.push({ level: 'info', code: 'exposure', dish: dish.id, text: `${dish.short}: ~${projected} min at room temperature before dinner — refrigerate leftovers by ${fmtTime(refrigerateBy!)}.` });
+      warnings.push({ level: 'info', code: 'exposure', dish: dish.id, text: `${dish.short}: ~${projected} min at room temperature before ${meal} — refrigerate leftovers by ${fmtTime(discardAt)}; after that, discard.` });
   }
 
   // ── Oven racks & burner lanes (display) ──
@@ -1068,9 +1342,12 @@ export function plan(input: PlanInput): Plan {
     .filter((t) => t.oven && out[t.id]!.startMs != null && out[t.id]!.endMs != null && out[t.id]!.status !== 'skipped')
     .map((t) => ({ t, s: out[t.id]!.startMs!, e: out[t.id]!.endMs! }))
     .sort((a, b) => a.s - b.s || a.t.id.localeCompare(b.t.id));
-  const rackFree = [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY];
+  const rackFreeBy = new Map<string, number[]>();
   const oven: Plan['oven'] = [];
   for (const it of ovenItems) {
+    const oid = ovenIdOf(it.t);
+    if (!rackFreeBy.has(oid)) rackFreeBy.set(oid, [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY]);
+    const rackFree = rackFreeBy.get(oid)!;
     let rack: 0 | 1 | 'both';
     if (it.t.oven!.slots === 2) {
       rack = 'both';
@@ -1080,7 +1357,7 @@ export function plan(input: PlanInput): Plan {
       rackFree[rack] = it.e;
     }
     out[it.t.id]!.rack = rack;
-    oven.push({ taskId: it.t.id, rack, startMs: it.s, endMs: it.e, tempF: it.t.oven!.tempF, transition: it.t.ovenTransitionTo != null });
+    oven.push({ taskId: it.t.id, ovenId: oid, rack, startMs: it.s, endMs: it.e, tempF: it.t.oven!.tempF, transition: it.t.ovenTransitionTo != null });
   }
   const stove = tasks
     .filter((t) => t.burners && out[t.id]!.startMs != null && out[t.id]!.endMs != null && out[t.id]!.status !== 'skipped')
@@ -1098,6 +1375,7 @@ export function plan(input: PlanInput): Plan {
   }
 
   const counted = tasks.filter((t) => out[t.id]!.status !== 'skipped');
+  const stats = planStats(input, tasks, out, dinnerMs);
   return {
     nowMs: input.nowMs,
     originMs: abs(0),
@@ -1117,6 +1395,99 @@ export function plan(input: PlanInput): Plan {
     burners,
     progress: { done: counted.filter((t) => out[t.id]!.status === 'done').length, total: counted.length },
     strategy: best?.label ?? 'none',
+    stats,
+  };
+}
+
+/** Raw (baseline-pace) hands-on minutes of a task, from the unscaled numbers recorded by applyPace. */
+export function rawCookMin(def: TaskDef, plannedCook: number): number {
+  if (!def.raw) return plannedCook;
+  if (def.attention === 'active') return def.raw.duration.nominal;
+  if (def.attention === 'external') return 0;
+  return (def.raw.lead ?? 0) + (def.raw.tail ?? 0) + (def.attention === 'periodic' ? (def.raw.checkpointDur ?? []).reduce((a, b) => a + b, 0) : 0);
+}
+
+function planStats(input: PlanInput, tasks: TaskDef[], out: Record<string, PlannedTask>, dinnerMs: number | null): PlanStats {
+  const live = tasks.filter((t) => ['scheduled', 'running', 'done'].includes(out[t.id]!.status));
+  const starts = live.filter((t) => t.phase !== 'night').map((t) => out[t.id]!.startMs).filter((x): x is number => x != null);
+  const ends = live.map((t) => out[t.id]!.endMs).filter((x): x is number => x != null);
+  const serve = Math.max(input.targetMs, dinnerMs ?? input.targetMs);
+  const ks = input.kitchenStartMs;
+  let activeMin = 0;
+  let activeRawMin = 0;
+  let nightActiveMin = 0;
+  let helperMin = 0;
+  const busy = new Set<number>();
+  for (const t of live) {
+    const pt = out[t.id]!;
+    if (t.owner === 'helper') {
+      helperMin += t.attention === 'active' ? t.duration.nominal : cookPattern(t, 0, t.duration.nominal).reduce((a, [x, y]) => a + y - x, 0);
+      continue;
+    }
+    let planned = 0;
+    if (pt.status === 'done') {
+      // Completed tasks: use their planned pattern length (actual hands-on time is not observable).
+      planned = t.attention === 'active' ? Math.round(((pt.endMs ?? 0) - (pt.startMs ?? 0)) / MINUTE) : cookPattern(t, 0, t.duration.nominal).reduce((a, [x, y]) => a + y - x, 0);
+    } else {
+      for (const [a, b] of pt.cook) {
+        planned += Math.round((b - a) / MINUTE);
+        for (let m = Math.floor(a / MINUTE); m < Math.floor(b / MINUTE); m++) busy.add(m);
+      }
+    }
+    if (t.phase === 'night') {
+      nightActiveMin += planned;
+      continue;
+    }
+    activeMin += planned;
+    activeRawMin += rawCookMin(t, planned);
+  }
+  const windowMin = Math.max(1, Math.round((serve - ks) / MINUTE));
+  let idle = 0;
+  let flex = 0;
+  let run = 0;
+  const flexEnd = Math.floor(serve / MINUTE) - 30;
+  const slackEnd = Math.floor(serve / MINUTE) - 15;
+  let slack = 0;
+  let slackRun = 0;
+  for (let m = Math.max(Math.floor(ks / MINUTE), Math.floor(input.nowMs / MINUTE)); m <= slackEnd; m++) {
+    if (m < slackEnd && !busy.has(m)) {
+      slackRun++;
+      continue;
+    }
+    if (slackRun >= 5) slack += slackRun;
+    slackRun = 0;
+  }
+  const ksMin = Math.floor(ks / MINUTE);
+  let preBusy = 0;
+  for (const m of busy) if (m >= ksMin && m < flexEnd) preBusy++;
+  for (const t of live) {
+    const pt = out[t.id]!;
+    if (pt.status !== 'done' || t.phase === 'night' || t.owner === 'helper') continue;
+    const a = Math.max(ksMin, Math.floor((pt.startMs ?? 0) / MINUTE));
+    const b = Math.min(flexEnd, Math.floor((pt.endMs ?? 0) / MINUTE));
+    if (t.attention === 'active' && b > a) preBusy += b - a;
+  }
+  for (let m = Math.floor(ks / MINUTE); m < Math.floor(serve / MINUTE); m++) {
+    if (busy.has(m) || m < Math.floor(input.nowMs / MINUTE)) {
+      run = 0;
+      continue;
+    }
+    idle++;
+    run++;
+    if (m < flexEnd) flex = Math.max(flex, run);
+  }
+  return {
+    startMs: starts.length ? Math.min(...starts) : null,
+    finishMs: ends.length ? Math.max(...ends) : null,
+    activeMin,
+    activeRawMin,
+    utilization: activeMin / windowMin,
+    utilizationPre: preBusy / Math.max(1, flexEnd - ksMin),
+    idleMin: idle,
+    flexMin: flex,
+    slackMin: slack,
+    nightActiveMin,
+    helperMin,
   };
 }
 
@@ -1147,6 +1518,13 @@ export function verifyPlan(input: PlanInput, p: Plan): string[] {
       if ((dp.status === 'skipped' || dp.status === 'blocked') && d.soft) continue;
       if (dp.status === 'skipped' || dp.status === 'blocked') v.push(`${t.id}: scheduled although prerequisite ${d.id} is ${dp.status}`);
       else if (dp.endMs == null || dp.endMs > x.startMs) v.push(`${t.id}: starts before dependency ${d.id} ends`);
+      else if (d.lag && dp.endMs + d.lag * MINUTE > x.startMs) v.push(`${t.id}: starts before the ${d.lag}-min minimum after ${d.id}`);
+    }
+    if (t.phase !== 'night' && input.morningReleaseMs != null && x.startMs < Math.floor(input.morningReleaseMs / MINUTE) * MINUTE) v.push(`${t.id}: planned before the morning start`);
+    if (t.oven && settings.ovens?.[ovenIdOf(t)] === false) v.push(`${t.id}: planned in unavailable oven ${ovenIdOf(t)}`);
+    for (const c of x.cookware) {
+      const win = input.wareWindows?.[c];
+      if (win && (x.startMs < Math.floor(win[0] / MINUTE) * MINUTE || x.endMs > Math.ceil(win[1] / MINUTE) * MINUTE)) v.push(`${t.id}: uses ${c} outside its available window`);
     }
     if (t.follows && pt[t.follows]!.status === 'scheduled' && pt[t.follows]!.endMs !== x.startMs) v.push(`${t.id}: must start right after ${t.follows}`);
   }
@@ -1154,11 +1532,13 @@ export function verifyPlan(input: PlanInput, p: Plan): string[] {
   const end = Math.max(nowFloor, ...liveTasks.map((t) => pt[t.id]!.endMs ?? nowFloor));
   for (let m = nowFloor; m < end; m += MINUTE) {
     let burners = 0;
-    let oven = 0;
+    const oven = new Map<string, number>();
     let schedBurner = false;
-    const temps = new Set<number>();
+    const temps = new Map<string, Set<number>>();
     const ware = new Map<string, string>();
     const cookers: string[] = [];
+    const helpers: string[] = [];
+    let runningHelper = 0;
     let runningCook = 0;
     for (const t of liveTasks) {
       const x = pt[t.id]!;
@@ -1167,13 +1547,20 @@ export function verifyPlan(input: PlanInput, p: Plan): string[] {
         burners += t.burners ?? 0;
         if (t.burners && x.status === 'scheduled') schedBurner = true;
         if (t.oven) {
-          oven += t.oven.slots;
-          temps.add(t.oven.tempF);
+          const oid = ovenIdOf(t);
+          oven.set(oid, (oven.get(oid) ?? 0) + t.oven.slots);
+          if (!temps.has(oid)) temps.set(oid, new Set());
+          temps.get(oid)!.add(t.oven.tempF);
         }
         for (const c of x.cookware) {
           if (ware.has(c)) v.push(`${c} double-booked (${ware.get(c)} & ${t.id})`);
           ware.set(c, t.id);
         }
+      }
+      if (x.helper?.some(([a, b]) => m >= a && m < b)) {
+        if (x.status === 'scheduled') helpers.push(t.id);
+        else runningHelper++;
+        if (input.helperWindow && (m < Math.floor(input.helperWindow[0] / MINUTE) * MINUTE || m >= input.helperWindow[1])) v.push(`${t.id}: helper task outside the helper's window`);
       }
       if (x.cook.some(([a, b]) => m >= a && m < b)) {
         if (x.status === 'scheduled') cookers.push(t.id);
@@ -1181,9 +1568,10 @@ export function verifyPlan(input: PlanInput, p: Plan): string[] {
       }
     }
     if (cookers.length > 1 || (cookers.length === 1 && runningCook > 0)) v.push(`cook double-booked at ${fmtTime(m)}: ${cookers.join(', ')}`);
+    if (helpers.length > 1 || (helpers.length === 1 && runningHelper > 0)) v.push(`helper double-booked at ${fmtTime(m)}: ${helpers.join(', ')}`);
     if (burners > settings.burners && schedBurner) v.push(`burners over capacity at ${fmtTime(m)}`);
-    if (oven > 2) v.push(`oven over capacity at ${fmtTime(m)}`);
-    if (temps.size > 1) v.push(`oven needs two temperatures at ${fmtTime(m)}`);
+    for (const [oid, n] of oven) if (n > (input.ovenRacks?.[oid] ?? 2)) v.push(`${oid === DEFAULT_OVEN ? 'oven' : `oven ${oid}`} over capacity at ${fmtTime(m)}`);
+    for (const [oid, ts] of temps) if (ts.size > 1) v.push(`${oid === DEFAULT_OVEN ? 'oven' : `oven ${oid}`} needs two temperatures at ${fmtTime(m)}`);
   }
   return [...new Set(v)];
 }
