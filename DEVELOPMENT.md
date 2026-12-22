@@ -113,6 +113,19 @@ Highlights: 2 dozen eggs · 2 lb unsalted butter (30 tbsp + 1 tsp used) · 1 qua
 - **Bookkeeping gaps:** the simulation can log a rest or hold a few minutes after the bake ends. The food is resting either way, and exposure counts from oven-out.
 - **Alarms:** foreground only; no background or lock-screen alarms on iOS.
 
+### Deployment (Christmas release)
+Commit `3864565` pushed to `main` on Dec 21 2026. GitHub Actions: **Deploy to GitHub Pages** succeeded (build: typecheck, Vitest, production build; deploy), and **CI** succeeded (typecheck, Vitest, build, Playwright).
+
+Live check with `node scripts/verify-live.mjs` (headless Chromium, 390×844) against https://teleryan25.github.io/thanksgiving-2026/:
+- HTTP 200; title "Christmas Brunch · Holiday Command Center"; Christmas is the default event, projected brunch 11:03 (Indra for the final 90 minutes).
+- Service worker controlling; "Offline-ready (20/20 files cached)"; offline reload OK.
+- In-app diagnostics: Christmas 14 passed, 0 failed; Thanksgiving 13 passed, 0 failed.
+- No console errors.
+
+The Thanksgiving event's date has passed, so its live plan starts from today and reports a very late dinner. That is the original app's behavior for a past date; its data and features are unchanged.
+
+Not verifiable from here: iPhone install, audio, and lock-screen behavior (see the manual checklist below).
+
 ## Thanksgiving 2026 (original release)
 
 ### Gate status (actual results, Nov 25 2026)
